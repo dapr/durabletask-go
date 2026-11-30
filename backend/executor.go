@@ -325,8 +325,8 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 			return
 		}
 		dispatch := activityDispatch{
-			completionToken:   token,
-			durableCompletion: g.pendingActivities.durableCompletion(workItem),
+			completionToken:        token,
+			completionWaitsForSave: g.pendingActivities.completionWaitsForSave(workItem),
 		}
 		untrack()
 		if err != nil {
@@ -644,7 +644,7 @@ func (g *grpcExecutor) dispatchToStream(
 		// committed history prefix it already holds and send only the delta.
 		ss.applyStatefulHistory(x.WorkflowRequest)
 	case *protos.WorkItem_ActivityRequest:
-		g.pendingActivities.dispatched(wi, streamID, ss.durableActivityCompletion)
+		g.pendingActivities.dispatched(wi, streamID, ss.activityCompletionWaitsForSave)
 	}
 
 	if err := g.sendWorkItem(stream, wi, outCh, sendFailed); err != nil {

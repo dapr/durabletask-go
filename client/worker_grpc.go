@@ -84,7 +84,7 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 				protos.WorkerCapability_WORKER_CAPABILITY_HEALTH_PING,
 				// Every work item runs on its own goroutine, so a
 				// CompleteActivityTask that waits never holds up a workflow.
-				protos.WorkerCapability_WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION,
+				protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE,
 			},
 		}
 		if c.statefulHistoryEnabled() {

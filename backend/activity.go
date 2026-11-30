@@ -34,9 +34,9 @@ type asyncActivityExecutor interface {
 // activityDispatch describes the dispatch an activity result was taken from.
 type activityDispatch struct {
 	completionToken string
-	// durableCompletion is true when the dispatch was sent on a stream that
-	// advertised WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION.
-	durableCompletion bool
+	// completionWaitsForSave is true when the dispatch was sent on a stream that
+	// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+	completionWaitsForSave bool
 }
 
 // NewActivityTaskWorker constructs an activity worker.
@@ -97,7 +97,7 @@ func (p *activityProcessor) ProcessWorkItemAsync(ctx context.Context, awi *Activ
 
 	settle := func(result *protos.HistoryEvent, dispatch activityDispatch, err error) {
 		awi.CompletionToken = dispatch.completionToken
-		awi.DurableCompletion = dispatch.durableCompletion
+		awi.CompletionWaitsForSave = dispatch.completionWaitsForSave
 		if span != nil {
 			if err != nil {
 				span.RecordError(err)

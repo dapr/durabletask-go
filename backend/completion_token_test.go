@@ -216,14 +216,14 @@ func Test_activityProcessor_recordsCompletionToken(t *testing.T) {
 }
 
 // The activity work item records whether the stream its dispatch was sent on
-// advertised WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION.
-func Test_activityProcessor_recordsDurableCompletion(t *testing.T) {
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func Test_activityProcessor_recordsWhetherCompletionWaitsForSave(t *testing.T) {
 	tests := map[string]struct {
 		caps []protos.WorkerCapability
 		want bool
 	}{
 		"advertised": {
-			caps: []protos.WorkerCapability{protos.WorkerCapability_WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION},
+			caps: []protos.WorkerCapability{protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE},
 			want: true,
 		},
 		"not advertised": {
@@ -275,7 +275,7 @@ func Test_activityProcessor_recordsDurableCompletion(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				require.FailNow(t, "activity did not end")
 			}
-			assert.Equal(t, tc.want, awi.DurableCompletion)
+			assert.Equal(t, tc.want, awi.CompletionWaitsForSave)
 		})
 	}
 }
