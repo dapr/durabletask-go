@@ -24,7 +24,10 @@ type execution struct {
 	key      string
 	task     pendingTask
 	streamID string
-	cancel   func()
+	// durableCompletion is true when the stream the execution was last sent
+	// on advertised WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION.
+	durableCompletion bool
+	cancel            func()
 }
 
 func newPendingTasks() *pendingTasks {
@@ -50,12 +53,22 @@ func (p *pendingTasks) add(key string, wi *protos.WorkItem, iid api.InstanceID, 
 	}
 }
 
-func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string) {
+func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string, durableCompletion bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	if e, ok := p.executions[wi]; ok {
 		e.streamID = streamID
+		e.durableCompletion = durableCompletion
 	}
+}
+
+// durableCompletion reports whether wi is pending and was last sent on a
+// stream that advertised WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION.
+func (p *pendingTasks) durableCompletion(wi *protos.WorkItem) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	e, ok := p.executions[wi]
+	return ok && e.durableCompletion
 }
 
 // isLatest reports whether wi is still pending and is the most recent

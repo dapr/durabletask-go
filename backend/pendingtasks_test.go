@@ -20,8 +20,8 @@ func Test_pendingTasksTracksEachExecution(t *testing.T) {
 	older, newer := &protos.WorkItem{}, &protos.WorkItem{}
 	doneOlder := p.add("k", older, api.InstanceID("wf1"), 3, func() { cancelled = append(cancelled, "older") })
 	doneNewer := p.add("k", newer, api.InstanceID("wf1"), 3, func() { cancelled = append(cancelled, "newer") })
-	p.dispatched(older, "s1")
-	p.dispatched(newer, "s2")
+	p.dispatched(older, "s1", false)
+	p.dispatched(newer, "s2", false)
 	assert.Equal(t, []pendingTask{{instanceID: "wf1", taskID: 3}}, p.all())
 	assert.False(t, p.isLatest(older))
 	assert.True(t, p.isLatest(newer))
@@ -59,7 +59,7 @@ func Test_pendingTasksConcurrentUse(t *testing.T) {
 			for range 200 {
 				wi := &protos.WorkItem{}
 				done := p.add("k", wi, api.InstanceID("wf1"), 0, func() {})
-				p.dispatched(wi, stream)
+				p.dispatched(wi, stream, false)
 				p.isLatest(wi)
 				p.onStream(stream)
 				p.all()
@@ -82,7 +82,7 @@ func (s ctxStream) Context() context.Context { return s.ctx }
 func sendOn(t *testing.T, g *grpcExecutor, streamID string, wi *protos.WorkItem) {
 	t.Helper()
 	outCh := make(chan *protos.WorkItem, 1)
-	require.NoError(t, g.dispatchToStream(ctxStream{ctx: t.Context()}, streamID, nil, wi, outCh, make(chan error)))
+	require.NoError(t, g.dispatchToStream(ctxStream{ctx: t.Context()}, streamID, newStreamState(streamID, &protos.GetWorkItemsRequest{}), wi, outCh, make(chan error)))
 }
 
 // startActivity runs one execution of wf1's task 0, reporting how it ended
@@ -92,7 +92,7 @@ func startActivity(t *testing.T, ctx context.Context, g *grpcExecutor) (*protos.
 	ended := make(chan error, 1)
 	g.executeActivityAsync(ctx, api.InstanceID("wf1"), &protos.HistoryEvent{
 		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{Name: "act"}},
-	}, ExecuteOptions{}, func(_ *protos.HistoryEvent, _ string, err error) { ended <- err })
+	}, ExecuteOptions{}, func(_ *protos.HistoryEvent, _ activityDispatch, err error) { ended <- err })
 	select {
 	case wi := <-g.workItemQueue:
 		return wi, ended

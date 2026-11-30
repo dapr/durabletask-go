@@ -68,6 +68,12 @@ type ActivityWorkItem struct {
 	// item's result was taken from. Like WorkflowWorkItem.CompletionToken,
 	// it is set only by an executor that delivers results by callback.
 	CompletionToken string
+	// DurableCompletion is true when the dispatch the result was taken from
+	// was sent on a work item stream whose worker advertised
+	// WORKER_CAPABILITY_DURABLE_ACTIVITY_COMPLETION. The backend may then
+	// answer the worker's CompleteActivityTask only once the result is
+	// recorded in the workflow that scheduled the activity.
+	DurableCompletion bool
 }
 
 // String implements core.WorkItem and fmt.Stringer
