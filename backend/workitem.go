@@ -68,6 +68,12 @@ type ActivityWorkItem struct {
 	// item's result was taken from. Like WorkflowWorkItem.CompletionToken,
 	// it is set only by an executor that delivers results by callback.
 	CompletionToken string
+	// CompletionWaitsForSave is true when the dispatch the result was taken from
+	// was sent on a work item stream whose worker advertised
+	// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE. The backend may then
+	// answer the worker's CompleteActivityTask only once the result is
+	// recorded in the workflow that scheduled the activity.
+	CompletionWaitsForSave bool
 }
 
 // String implements core.WorkItem and fmt.Stringer

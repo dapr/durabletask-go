@@ -288,7 +288,7 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 
 // executeActivityAsync is the event-driven form of ExecuteActivity, with the
 // same contract as executeWorkflowAsync.
-func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.InstanceID, e *protos.HistoryEvent, opts ExecuteOptions, done func(*protos.HistoryEvent, string, error)) {
+func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.InstanceID, e *protos.HistoryEvent, opts ExecuteOptions, done func(*protos.HistoryEvent, activityDispatch, error)) {
 
 	key := GetActivityExecutionKey(string(iid), e.EventId)
 
@@ -324,17 +324,21 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 		if !wait.settle() {
 			return
 		}
+		dispatch := activityDispatch{
+			completionToken:        token,
+			completionWaitsForSave: g.pendingActivities.completionWaitsForSave(workItem),
+		}
 		untrack()
 		if err != nil {
 			if errors.Is(err, api.ErrTaskCancelled) {
-				done(nil, token, errors.New("operation aborted"))
+				done(nil, dispatch, errors.New("operation aborted"))
 				return
 			}
 			g.logger.Warnf("%s/%s#%d: failed before receiving activity result", iid, task.Name, e.EventId)
-			done(nil, token, err)
+			done(nil, dispatch, err)
 			return
 		}
-		done(activityResponseEvent(e, task, resp), token, nil)
+		done(activityResponseEvent(e, task, resp), dispatch, nil)
 	}
 	untrack = g.pendingActivities.add(key, workItem, iid, e.EventId, func() {
 		deliver(nil, api.ErrTaskCancelled)
@@ -396,7 +400,7 @@ func (executor *grpcExecutor) ExecuteActivity(ctx context.Context, iid api.Insta
 		err   error
 	}
 	resultCh := make(chan result, 1)
-	executor.executeActivityAsync(ctx, iid, e, opts, func(event *protos.HistoryEvent, _ string, err error) {
+	executor.executeActivityAsync(ctx, iid, e, opts, func(event *protos.HistoryEvent, _ activityDispatch, err error) {
 		resultCh <- result{event: event, err: err}
 	})
 	r := <-resultCh
@@ -641,6 +645,7 @@ func (g *grpcExecutor) dispatchToStream(
 		ss.applyStatefulHistory(x.WorkflowRequest)
 	case *protos.WorkItem_ActivityRequest:
 		g.pendingActivities.dispatched(wi, streamID)
+		g.pendingActivities.setCompletionWaitsForSave(wi, ss.activityCompletionWaitsForSave)
 	}
 
 	if err := g.sendWorkItem(stream, wi, outCh, sendFailed); err != nil {

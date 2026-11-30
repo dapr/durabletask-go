@@ -214,3 +214,68 @@ func Test_activityProcessor_recordsCompletionToken(t *testing.T) {
 		})
 	}
 }
+
+// The activity work item records whether the stream its dispatch was sent on
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func Test_activityProcessor_recordsWhetherCompletionWaitsForSave(t *testing.T) {
+	tests := map[string]struct {
+		caps []protos.WorkerCapability
+		want bool
+	}{
+		"advertised": {
+			caps: []protos.WorkerCapability{protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE},
+			want: true,
+		},
+		"not advertised": {
+			caps: []protos.WorkerCapability{protos.WorkerCapability_WORKER_CAPABILITY_HEALTH_PING},
+			want: false,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			be := &fakeCallbackBackend{}
+			g := &grpcExecutor{
+				workItemQueue:     make(chan *protos.WorkItem, 1),
+				pendingWorkflows:  newPendingTasks(),
+				pendingActivities: newPendingTasks(),
+				streams:           &sync.Map{},
+				backend:           be,
+				logger:            DefaultLogger(),
+			}
+			p := newActivityProcessor(nil, g, nil, "")
+
+			awi := &ActivityWorkItem{
+				InstanceID: "wf1",
+				NewEvent: &protos.HistoryEvent{
+					EventId:   1,
+					Timestamp: timestamppb.New(time.Now()),
+					EventType: &protos.HistoryEvent_TaskScheduled{
+						TaskScheduled: &protos.TaskScheduledEvent{Name: "act"},
+					},
+				},
+			}
+
+			ended := make(chan error, 1)
+			p.ProcessWorkItemAsync(context.Background(), awi, func(err error) { ended <- err })
+
+			var wi *protos.WorkItem
+			select {
+			case wi = <-g.workItemQueue:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "work item was not dispatched")
+			}
+			ss := newStreamState("s1", &protos.GetWorkItemsRequest{Capabilities: tc.caps})
+			require.NoError(t, g.dispatchToStream(ctxStream{ctx: t.Context()}, "s1", ss, wi, make(chan *protos.WorkItem, 1), make(chan error)))
+
+			be.deliverActivity(&protos.ActivityResponse{InstanceId: "wf1", TaskId: 1, CompletionToken: wi.GetCompletionToken()})
+
+			select {
+			case err := <-ended:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "activity did not end")
+			}
+			assert.Equal(t, tc.want, awi.CompletionWaitsForSave)
+		})
+	}
+}

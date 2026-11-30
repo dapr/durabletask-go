@@ -82,7 +82,7 @@ func (s ctxStream) Context() context.Context { return s.ctx }
 func sendOn(t *testing.T, g *grpcExecutor, streamID string, wi *protos.WorkItem) {
 	t.Helper()
 	outCh := make(chan *protos.WorkItem, 1)
-	require.NoError(t, g.dispatchToStream(ctxStream{ctx: t.Context()}, streamID, nil, wi, outCh, make(chan error)))
+	require.NoError(t, g.dispatchToStream(ctxStream{ctx: t.Context()}, streamID, newStreamState(streamID, &protos.GetWorkItemsRequest{}), wi, outCh, make(chan error)))
 }
 
 // startActivity runs one execution of wf1's task 0, reporting how it ended
@@ -92,7 +92,7 @@ func startActivity(t *testing.T, ctx context.Context, g *grpcExecutor) (*protos.
 	ended := make(chan error, 1)
 	g.executeActivityAsync(ctx, api.InstanceID("wf1"), &protos.HistoryEvent{
 		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{Name: "act"}},
-	}, ExecuteOptions{}, func(_ *protos.HistoryEvent, _ string, err error) { ended <- err })
+	}, ExecuteOptions{}, func(_ *protos.HistoryEvent, _ activityDispatch, err error) { ended <- err })
 	select {
 	case wi := <-g.workItemQueue:
 		return wi, ended

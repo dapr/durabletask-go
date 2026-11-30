@@ -24,7 +24,10 @@ type execution struct {
 	key      string
 	task     pendingTask
 	streamID string
-	cancel   func()
+	// completionWaitsForSave is true when the stream the execution was last sent
+	// on advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+	completionWaitsForSave bool
+	cancel                 func()
 }
 
 func newPendingTasks() *pendingTasks {
@@ -56,6 +59,25 @@ func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string) {
 	if e, ok := p.executions[wi]; ok {
 		e.streamID = streamID
 	}
+}
+
+// setCompletionWaitsForSave records whether the stream wi is being sent on
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func (p *pendingTasks) setCompletionWaitsForSave(wi *protos.WorkItem, waits bool) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if e, ok := p.executions[wi]; ok {
+		e.completionWaitsForSave = waits
+	}
+}
+
+// completionWaitsForSave reports whether wi is pending and was last sent on a
+// stream that advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func (p *pendingTasks) completionWaitsForSave(wi *protos.WorkItem) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	e, ok := p.executions[wi]
+	return ok && e.completionWaitsForSave
 }
 
 // isLatest reports whether wi is still pending and is the most recent
