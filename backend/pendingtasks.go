@@ -53,12 +53,21 @@ func (p *pendingTasks) add(key string, wi *protos.WorkItem, iid api.InstanceID, 
 	}
 }
 
-func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string, completionWaitsForSave bool) {
+func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	if e, ok := p.executions[wi]; ok {
 		e.streamID = streamID
-		e.completionWaitsForSave = completionWaitsForSave
+	}
+}
+
+// setCompletionWaitsForSave records whether the stream wi is being sent on
+// advertised WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE.
+func (p *pendingTasks) setCompletionWaitsForSave(wi *protos.WorkItem, waits bool) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if e, ok := p.executions[wi]; ok {
+		e.completionWaitsForSave = waits
 	}
 }
 

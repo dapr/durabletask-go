@@ -20,8 +20,8 @@ func Test_pendingTasksTracksEachExecution(t *testing.T) {
 	older, newer := &protos.WorkItem{}, &protos.WorkItem{}
 	doneOlder := p.add("k", older, api.InstanceID("wf1"), 3, func() { cancelled = append(cancelled, "older") })
 	doneNewer := p.add("k", newer, api.InstanceID("wf1"), 3, func() { cancelled = append(cancelled, "newer") })
-	p.dispatched(older, "s1", false)
-	p.dispatched(newer, "s2", false)
+	p.dispatched(older, "s1")
+	p.dispatched(newer, "s2")
 	assert.Equal(t, []pendingTask{{instanceID: "wf1", taskID: 3}}, p.all())
 	assert.False(t, p.isLatest(older))
 	assert.True(t, p.isLatest(newer))
@@ -59,7 +59,7 @@ func Test_pendingTasksConcurrentUse(t *testing.T) {
 			for range 200 {
 				wi := &protos.WorkItem{}
 				done := p.add("k", wi, api.InstanceID("wf1"), 0, func() {})
-				p.dispatched(wi, stream, false)
+				p.dispatched(wi, stream)
 				p.isLatest(wi)
 				p.onStream(stream)
 				p.all()

@@ -639,12 +639,13 @@ func (g *grpcExecutor) dispatchToStream(
 ) error {
 	switch x := wi.Request.(type) {
 	case *protos.WorkItem_WorkflowRequest:
-		g.pendingWorkflows.dispatched(wi, streamID, false)
+		g.pendingWorkflows.dispatched(wi, streamID)
 		// If this stream retains instance history between turns, omit the
 		// committed history prefix it already holds and send only the delta.
 		ss.applyStatefulHistory(x.WorkflowRequest)
 	case *protos.WorkItem_ActivityRequest:
-		g.pendingActivities.dispatched(wi, streamID, ss.activityCompletionWaitsForSave)
+		g.pendingActivities.dispatched(wi, streamID)
+		g.pendingActivities.setCompletionWaitsForSave(wi, ss.activityCompletionWaitsForSave)
 	}
 
 	if err := g.sendWorkItem(stream, wi, outCh, sendFailed); err != nil {
