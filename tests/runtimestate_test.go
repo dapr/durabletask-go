@@ -1244,6 +1244,7 @@ func Test_CreateDetachedWorkflow(t *testing.T) {
 	const expectedTraceState = "trace_state_detached"
 
 	expectedInput := wrapperspb.String(`{"hello":"world"}`)
+	expectedVersion := wrapperspb.String("v2")
 	expectedTags := map[string]string{"team": "growth"}
 	expectedStart := timestamppb.New(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC))
 
@@ -1270,6 +1271,7 @@ func Test_CreateDetachedWorkflow(t *testing.T) {
 				CreateDetachedWorkflow: &protos.CreateDetachedWorkflowAction{
 					InstanceId:              expectedInstanceID,
 					Name:                    expectedName,
+					Version:                 expectedVersion,
 					Input:                   expectedInput,
 					Tags:                    expectedTags,
 					ScheduledStartTimestamp: expectedStart,
@@ -1296,6 +1298,8 @@ func Test_CreateDetachedWorkflow(t *testing.T) {
 	require.NotNil(t, created)
 	assert.Equal(t, expectedTaskID, state.NewEvents[0].EventId)
 	assert.Equal(t, expectedInstanceID, created.InstanceId)
+	assert.Equal(t, expectedName, created.Name)
+	assert.Equal(t, expectedVersion.GetValue(), created.Version.GetValue())
 	assert.Nil(t, state.NewEvents[0].GetChildWorkflowInstanceCreated())
 
 	// The spawned instance is delivered as a pending message carrying an
@@ -1426,6 +1430,9 @@ func Test_CreateDetachedWorkflow_RouterPropagated(t *testing.T) {
 	assert.Equal(t, targetAppID, historyRouter.GetTargetAppID())
 	assert.Equal(t, "caller-app", historyRouter.GetSourceAppID(),
 		"caller's audit-trail event records the SourceAppID as expected")
+	created := state.NewEvents[0].GetDetachedWorkflowInstanceCreated()
+	require.NotNil(t, created)
+	assert.Equal(t, "Spawned", created.Name)
 }
 
 // Test_CreateDetachedWorkflow_DispatcherCorrelationInvariant locks in
