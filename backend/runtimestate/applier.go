@@ -379,7 +379,6 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						InstanceId: createDetached.InstanceId,
 						Name:       createDetached.Name,
 						Version:    createDetached.Version,
-						AppID:      action.Router.TargetAppID,
 					},
 				},
 				Router: action.Router,

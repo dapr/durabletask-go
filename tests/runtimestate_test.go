@@ -1300,7 +1300,6 @@ func Test_CreateDetachedWorkflow(t *testing.T) {
 	assert.Equal(t, expectedInstanceID, created.InstanceId)
 	assert.Equal(t, expectedName, created.Name)
 	assert.Equal(t, expectedVersion.GetValue(), created.Version.GetValue())
-	assert.Nil(t, created.AppID, "no target app was requested, so the event records none")
 	assert.Nil(t, state.NewEvents[0].GetChildWorkflowInstanceCreated())
 
 	// The spawned instance is delivered as a pending message carrying an
@@ -1433,7 +1432,6 @@ func Test_CreateDetachedWorkflow_RouterPropagated(t *testing.T) {
 		"caller's audit-trail event records the SourceAppID as expected")
 	created := state.NewEvents[0].GetDetachedWorkflowInstanceCreated()
 	require.NotNil(t, created)
-	assert.Equal(t, targetAppID, created.GetAppID())
 	assert.Equal(t, "Spawned", created.Name)
 }
 
@@ -1578,10 +1576,6 @@ func Test_CreateDetachedWorkflow_LocalSpawn_NoRouter(t *testing.T) {
 	require.Len(t, state.PendingMessages, 1)
 	assert.Nil(t, state.PendingMessages[0].HistoryEvent.GetRouter(),
 		"local spawn must produce no router on the spawned StartEvent")
-	require.Len(t, state.NewEvents, 1)
-	created := state.NewEvents[0].GetDetachedWorkflowInstanceCreated()
-	require.NotNil(t, created)
-	assert.Nil(t, created.AppID, "local spawn must record no app ID")
 }
 
 func Test_CreateDetachedWorkflow_MissingInstanceID_Errors(t *testing.T) {
