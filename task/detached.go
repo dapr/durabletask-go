@@ -123,6 +123,12 @@ func WithDetachedWorkflowAppNamespace(namespace string) DetachedWorkflowOptionsF
 // '-' separator keeps the generated ID safe for consumers that
 // propagate the instance id into RFC 1123 subdomain identifiers.
 //
+// On replay, the Nth call returns the instance ID that history recorded
+// for the Nth detached spawn, overriding both the default and
+// WithDetachedWorkflowInstanceID. This keeps a rerun of the caller (which
+// runs under a new instance ID) pointing at the already-spawned instance
+// instead of spawning a second one.
+//
 // If the workflow author needs the spawned workflow's result, they should
 // model the dependency through external events (RaiseEvent / WaitForEvent)
 // or shared state — there is no built-in completion channel.
@@ -147,6 +153,14 @@ func (ctx *WorkflowContext) ScheduleNewDetachedWorkflow(workflow any, opts ...De
 	} else {
 		instanceID = *options.instanceID
 	}
+
+	// On replay, the spawn at this position already happened: hand back the
+	// instance ID recorded in history rather than the one computed above,
+	// which differs when the caller's own instance ID changed (rerun).
+	if ctx.detachedCallIndex < len(ctx.recordedDetachedIDs) {
+		instanceID = ctx.recordedDetachedIDs[ctx.detachedCallIndex]
+	}
+	ctx.detachedCallIndex++
 
 	workflowName := helpers.GetTaskFunctionName(workflow)
 
@@ -196,6 +210,18 @@ func (ctx *WorkflowContext) onDetachedWorkflowCreated(taskID int32, dw *protos.D
 	if scheduled := a.GetCreateDetachedWorkflow().GetInstanceId(); scheduled != dw.InstanceId {
 		return fmt.Errorf(
 			"a previous execution called ScheduleNewDetachedWorkflow for instance ID '%s' and sequence number %d at this point in the workflow logic, but the current execution scheduled instance ID '%s'",
+			dw.InstanceId,
+			taskID,
+			scheduled,
+		)
+	}
+	// On replay the instance ID above always matches, because the call returned
+	// the recorded one. The name is what still tells a changed call apart.
+	// Histories written before the name was recorded carry an empty name.
+	if scheduled := a.GetCreateDetachedWorkflow().GetName(); dw.GetName() != "" && scheduled != dw.GetName() {
+		return fmt.Errorf(
+			"a previous execution called ScheduleNewDetachedWorkflow for workflow '%s' with instance ID '%s' and sequence number %d at this point in the workflow logic, but the current execution scheduled workflow '%s'",
+			dw.GetName(),
 			dw.InstanceId,
 			taskID,
 			scheduled,

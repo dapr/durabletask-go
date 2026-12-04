@@ -72,6 +72,14 @@ type WorkflowContext struct {
 	// action sequence. Reset by start() each replay so the same workflow
 	// code path always produces the same IDs.
 	defaultDetachedWorkflowCounter int32
+
+	// recordedDetachedIDs holds the instance IDs of the detached workflows
+	// already spawned according to past history, in order. The Nth
+	// ScheduleNewDetachedWorkflow call of an execution returns the Nth
+	// recorded ID, so a replay under a different caller instance ID (a
+	// rerun) keeps referring to the instance that actually exists.
+	recordedDetachedIDs []string
+	detachedCallIndex   int
 }
 
 // callChildWorkflowOptions is a struct that holds the options for the CallChildWorkflow workflow method.
@@ -203,6 +211,13 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 	ctx.historyIndex = 0
 	ctx.sequenceNumber = 0
 	ctx.defaultDetachedWorkflowCounter = 0
+	ctx.detachedCallIndex = 0
+	ctx.recordedDetachedIDs = nil
+	for _, e := range ctx.oldEvents {
+		if dw := e.GetDetachedWorkflowInstanceCreated(); dw != nil {
+			ctx.recordedDetachedIDs = append(ctx.recordedDetachedIDs, dw.GetInstanceId())
+		}
+	}
 	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
 

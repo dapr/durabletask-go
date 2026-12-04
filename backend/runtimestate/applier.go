@@ -50,6 +50,11 @@ type ActionsResult struct {
 	// generation received, so the new generation continues to see the
 	// chain. Nil if propagation is not active for this workflow.
 	NewIncomingHistory *protos.PropagatedHistory
+
+	// DroppedDetachedIDs lists the IDs of CreateDetachedWorkflow actions
+	// that were ignored because history already records a detached spawn
+	// at that ID. Non-empty only when the worker replayed incorrectly.
+	DroppedDetachedIDs []int32
 }
 
 func NewApplier(appID string, namespace string) *Applier {
@@ -371,6 +376,16 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 				return result, fmt.Errorf("CreateDetachedWorkflowAction requires an instance ID")
 			}
 
+			// A spawn already recorded at this ID must not start a second
+			// instance. A worker only re-sends it when its replay failed to
+			// match the history event, e.g. after a rerun changed the
+			// caller's instance ID. Dropped rather than rejected: an error
+			// here would have the backend retry the same turn forever.
+			if detachedAlreadyCreated(s, action.Id) {
+				result.DroppedDetachedIDs = append(result.DroppedDetachedIDs, action.Id)
+				continue
+			}
+
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
@@ -537,4 +552,17 @@ func clonePriority(p *protos.Priority) *protos.Priority {
 		return nil
 	}
 	return proto.Clone(p).(*protos.Priority)
+}
+
+// ponytail: linear scan per detached action; build an ID set once per
+// Actions call if workflows start spawning many detached instances per turn.
+func detachedAlreadyCreated(s *protos.WorkflowRuntimeState, id int32) bool {
+	for _, events := range [][]*protos.HistoryEvent{s.OldEvents, s.NewEvents} {
+		for _, e := range events {
+			if e.GetEventId() == id && e.GetDetachedWorkflowInstanceCreated() != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
