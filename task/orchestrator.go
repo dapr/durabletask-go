@@ -82,6 +82,7 @@ type callChildWorkflowOptions struct {
 	targetAppNamespace *string
 	retryPolicy        *RetryPolicy
 	propagationScope   *protos.HistoryPropagationScope
+	inheritedTags      []string
 }
 
 // ChildWorkflowOption is the interface for options passed to CallChildWorkflow.
@@ -158,6 +159,17 @@ func WithRawChildWorkflowInput(input *wrapperspb.StringValue) ChildWorkflowOptio
 func WithChildWorkflowInstanceID(instanceID string) ChildWorkflowOptionFunc {
 	return func(opts *callChildWorkflowOptions) error {
 		opts.instanceID = instanceID
+		return nil
+	}
+}
+
+// WithChildWorkflowInheritedTags names tags of the calling workflow that the
+// child workflow starts with too, with the caller's values. A name the
+// calling workflow has no tag for is skipped. Without this option a child
+// starts with no tags.
+func WithChildWorkflowInheritedTags(names ...string) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		opts.inheritedTags = append(opts.inheritedTags, names...)
 		return nil
 	}
 }
@@ -489,9 +501,10 @@ func (ctx *WorkflowContext) CallChildWorkflow(workflow interface{}, opts ...Chil
 // runtime onto the ChildWorkflowInstanceCreatedEvent for retry-chain correlation.
 func (ctx *WorkflowContext) internalCallChildWorkflow(workflowName string, options *callChildWorkflowOptions, retryParentInstanceID *string) *completableTask {
 	createChildWorkflow := &protos.CreateChildWorkflowAction{
-		Name:       workflowName,
-		Input:      options.rawInput,
-		InstanceId: options.instanceID,
+		Name:          workflowName,
+		Input:         options.rawInput,
+		InstanceId:    options.instanceID,
+		InheritedTags: options.inheritedTags,
 	}
 	if retryParentInstanceID != nil {
 		createChildWorkflow.RetryParentInstanceInfo = &protos.RetryParentInstanceInfo{
