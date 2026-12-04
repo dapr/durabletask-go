@@ -157,10 +157,12 @@ func (ctx *WorkflowContext) ScheduleNewDetachedWorkflow(workflow any, opts ...De
 	// On replay, the spawn at this position already happened: hand back the
 	// instance ID recorded in history rather than the one computed above,
 	// which differs when the caller's own instance ID changed (rerun).
-	if ctx.detachedCallIndex < len(ctx.recordedDetachedIDs) {
-		instanceID = ctx.recordedDetachedIDs[ctx.detachedCallIndex]
+	if ctx.detachedCallIndex < len(ctx.recordedDetached) {
+		if recorded := ctx.recordedDetached[ctx.detachedCallIndex]; recorded.eventID <= ctx.sequenceNumber {
+			instanceID = recorded.instanceID
+			ctx.detachedCallIndex++
+		}
 	}
-	ctx.detachedCallIndex++
 
 	workflowName := helpers.GetTaskFunctionName(workflow)
 

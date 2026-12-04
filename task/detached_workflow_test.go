@@ -325,3 +325,88 @@ func TestOnDetachedWorkflowCreated_NameMismatch_Errors(t *testing.T) {
 	require.NoError(t, ctx.processEvent(evDetachedCreated(0, "spawned")))
 	assert.Empty(t, ctx.pendingActions)
 }
+
+// A first turn whose remote dispatches partly failed is saved without the
+// spawns that failed. The call for a missing spawn must stay a new spawn and
+// must not take the ID recorded for a later call.
+func TestScheduleNewWorkflow_ReplayWithMissingEarlierSpawn(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "caller", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(1, "caller-1"),
+	}, nil)
+	actions := ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"caller-0", "caller-1"}, got)
+	var detached []string
+	for _, a := range actions {
+		assert.Nil(t, a.GetCompleteWorkflow(), "replay must not fail the workflow")
+		if d := a.GetCreateDetachedWorkflow(); d != nil {
+			detached = append(detached, d.GetInstanceId())
+		}
+	}
+	assert.Equal(t, []string{"caller-0"}, detached)
+}
+
+// A duplicate event for an event ID stands for the same call as the first.
+func TestScheduleNewWorkflow_ReplayIgnoresDuplicateEventID(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "rerun", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(0, "original-0"),
+		evDetachedCreated(0, "duplicate"),
+		evDetachedCreated(1, "original-1"),
+	}, nil)
+	ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"original-0", "original-1"}, got)
+}
+
+// A workflow that spawns and returns has queued its completion before the
+// recorded spawn is checked. A mismatch must still fail it.
+func TestScheduleNewWorkflow_ReplayFailureReplacesQueuedCompletion(t *testing.T) {
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		_, err := ctx.ScheduleNewDetachedWorkflow("audit")
+		return "done", err
+	}))
+
+	created := evDetachedCreated(0, "caller-0")
+	created.GetDetachedWorkflowInstanceCreated().Name = "notify"
+	ctx := NewWorkflowContext(r, "caller", []*protos.HistoryEvent{evExecutionStarted("wf"), created}, nil)
+	actions := ctx.start()
+
+	var statuses []protos.OrchestrationStatus
+	for _, a := range actions {
+		if c := a.GetCompleteWorkflow(); c != nil {
+			statuses = append(statuses, c.GetWorkflowStatus())
+		}
+	}
+	assert.Equal(t, []protos.OrchestrationStatus{protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED}, statuses)
+}

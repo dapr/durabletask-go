@@ -29,6 +29,11 @@ import (
 // dropOptionalExternalEventTimerAt).
 var externalEventIndefiniteFireAt = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
 
+type recordedDetachedSpawn struct {
+	eventID    int32
+	instanceID string
+}
+
 // Workflow is the functional interface for workflow functions.
 type Workflow func(ctx *WorkflowContext) (any, error)
 
@@ -78,8 +83,13 @@ type WorkflowContext struct {
 	// ScheduleNewDetachedWorkflow call of an execution returns the Nth
 	// recorded ID, so a replay under a different caller instance ID (a
 	// rerun) keeps referring to the instance that actually exists.
-	recordedDetachedIDs []string
-	detachedCallIndex   int
+	//
+	// A recorded spawn is only handed to a call whose sequence number has
+	// reached the event's ID. An event with a higher ID belongs to a later
+	// call: the spawn in between is missing from history (its dispatch
+	// failed and is being retried), so the earlier call is still new.
+	recordedDetached  []recordedDetachedSpawn
+	detachedCallIndex int
 }
 
 // callChildWorkflowOptions is a struct that holds the options for the CallChildWorkflow workflow method.
@@ -212,11 +222,21 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 	ctx.sequenceNumber = 0
 	ctx.defaultDetachedWorkflowCounter = 0
 	ctx.detachedCallIndex = 0
-	ctx.recordedDetachedIDs = nil
+	ctx.recordedDetached = nil
 	for _, e := range ctx.oldEvents {
-		if dw := e.GetDetachedWorkflowInstanceCreated(); dw != nil {
-			ctx.recordedDetachedIDs = append(ctx.recordedDetachedIDs, dw.GetInstanceId())
+		dw := e.GetDetachedWorkflowInstanceCreated()
+		if dw == nil {
+			continue
 		}
+		// A repeated event ID is a duplicate left by a worker that sent the
+		// spawn twice. Only the first one stands for a call.
+		if n := len(ctx.recordedDetached); n > 0 && ctx.recordedDetached[n-1].eventID >= e.GetEventId() {
+			continue
+		}
+		ctx.recordedDetached = append(ctx.recordedDetached, recordedDetachedSpawn{
+			eventID:    e.GetEventId(),
+			instanceID: dw.GetInstanceId(),
+		})
 	}
 	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
@@ -237,6 +257,14 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 			if api.IsUnsupportedVersionError(err) {
 				ctx.setVersionNotRegistered()
 				break
+			}
+			// A replay failure can surface after the workflow function already
+			// returned, for example when a spawn-then-return workflow no longer
+			// matches its history. The failure replaces the queued completion.
+			for id, a := range ctx.pendingActions {
+				if a.GetCompleteWorkflow() != nil {
+					delete(ctx.pendingActions, id)
+				}
 			}
 			ctx.setFailed(err)
 			break
