@@ -79,3 +79,51 @@ func Test_RuntimeState_ContinueAsNew_KeepsTags(t *testing.T) {
 	tags["owner"] = "changed"
 	assert.Equal(t, "user-1", started.GetTags()["owner"], "the next execution holds a copy")
 }
+
+// startChild applies, to a parent started with tags, one action that starts a
+// child naming inherited. It returns the child's start event and the parent's
+// record of creating it.
+func startChild(t *testing.T, tags map[string]string, inherited ...string) (*protos.ExecutionStartedEvent, *protos.ChildWorkflowInstanceCreatedEvent) {
+	t.Helper()
+	start := startedWithPriority("parent", nil)
+	start.GetExecutionStarted().Tags = tags
+	state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{start})
+	actions := []*protos.WorkflowAction{{
+		Id: 1,
+		WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{
+			CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "child", InheritedTags: inherited},
+		},
+	}}
+
+	_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, state.PendingMessages, 1)
+	var created *protos.ChildWorkflowInstanceCreatedEvent
+	for _, e := range state.NewEvents {
+		if c := e.GetChildWorkflowInstanceCreated(); c != nil {
+			created = c
+		}
+	}
+	require.NotNil(t, created)
+	return state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted(), created
+}
+
+func Test_RuntimeState_ChildWorkflow_InheritsNamedTags(t *testing.T) {
+	tags := map[string]string{"owner": "user-1", "team": "a"}
+	started, created := startChild(t, tags, "owner", "tenant")
+
+	want := map[string]string{"owner": "user-1"}
+	assert.Equal(t, want, started.GetTags(), "the named tags the parent has, and no others")
+	assert.Equal(t, want, created.GetTags(), "recorded for a rerun")
+
+	started.GetTags()["owner"] = "changed"
+	assert.Equal(t, "user-1", tags["owner"], "the child holds a copy")
+	assert.Equal(t, "user-1", created.GetTags()["owner"], "and so does the record")
+}
+
+func Test_RuntimeState_ChildWorkflow_StartsWithoutTags(t *testing.T) {
+	started, created := startChild(t, map[string]string{"owner": "user-1"})
+
+	assert.Empty(t, started.GetTags())
+	assert.Empty(t, created.GetTags())
+}

@@ -304,6 +304,9 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 			if createSO.InstanceId == "" {
 				createSO.InstanceId = helpers.GenerateChildWorkflowInstanceID(s.InstanceId, action.Id)
 			}
+			// The child starts with the parent's values for the tags the
+			// call names, and the parent's history records them for a rerun.
+			tags := inheritedTags(s.StartEvent.GetTags(), createSO.GetInheritedTags())
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
@@ -316,6 +319,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: createSO.HistoryPropagationScope,
 						RetryParentInstanceInfo: createSO.GetRetryParentInstanceInfo(),
+						Tags:                    tags,
 					},
 				},
 				Router: action.Router,
@@ -337,6 +341,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						},
 						ParentTraceContext: currentTraceContext,
 						Priority:           clonePriority(s.StartEvent.Priority),
+						Tags:               maps.Clone(tags),
 					},
 				},
 				Router: action.Router,
@@ -537,4 +542,21 @@ func clonePriority(p *protos.Priority) *protos.Priority {
 		return nil
 	}
 	return proto.Clone(p).(*protos.Priority)
+}
+
+// inheritedTags is the values in parent of the tags names lists, in a new map.
+// Nil when parent has none of them.
+func inheritedTags(parent map[string]string, names []string) map[string]string {
+	var tags map[string]string
+	for _, name := range names {
+		value, ok := parent[name]
+		if !ok {
+			continue
+		}
+		if tags == nil {
+			tags = make(map[string]string, len(names))
+		}
+		tags[name] = value
+	}
+	return tags
 }
