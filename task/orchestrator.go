@@ -1,11 +1,13 @@
 package task
 
 import (
+	"cmp"
 	"container/list"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -230,7 +232,9 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 		}
 		// A repeated event ID is a duplicate left by a worker that sent the
 		// spawn twice. Only the first one stands for a call.
-		if n := len(ctx.recordedDetached); n > 0 && ctx.recordedDetached[n-1].eventID >= e.GetEventId() {
+		if slices.ContainsFunc(ctx.recordedDetached, func(r recordedDetachedSpawn) bool {
+			return r.eventID == e.GetEventId()
+		}) {
 			continue
 		}
 		ctx.recordedDetached = append(ctx.recordedDetached, recordedDetachedSpawn{
@@ -238,6 +242,10 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 			instanceID: dw.GetInstanceId(),
 		})
 	}
+	// A retried partial dispatch records an earlier spawn after a later one.
+	slices.SortStableFunc(ctx.recordedDetached, func(a, b recordedDetachedSpawn) int {
+		return cmp.Compare(a.eventID, b.eventID)
+	})
 	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
 

@@ -410,3 +410,33 @@ func TestScheduleNewWorkflow_ReplayFailureReplacesQueuedCompletion(t *testing.T)
 	}
 	assert.Equal(t, []protos.OrchestrationStatus{protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED}, statuses)
 }
+
+// A retried partial dispatch records the earlier spawn after the later one.
+func TestScheduleNewWorkflow_ReplayWithSpawnsRecordedOutOfOrder(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "rerun", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(1, "original-1"),
+		evDetachedCreated(0, "original-0"),
+	}, nil)
+	actions := ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"original-0", "original-1"}, got)
+	for _, a := range actions {
+		assert.Nil(t, a.GetCompleteWorkflow(), "replay must not fail the workflow")
+		assert.Nil(t, a.GetCreateDetachedWorkflow())
+	}
+}
