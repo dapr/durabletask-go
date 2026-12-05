@@ -225,6 +225,10 @@ func (t *workflowTurn) applyResponse(results *protos.WorkflowResponse, completio
 		return
 	}
 
+	for _, id := range applyResult.DroppedDetachedIDs {
+		w.logger.Warnf("%v: ignored detached workflow action %d: history already records a detached workflow at that ID, so the worker replayed non-deterministically", wi.InstanceID, id)
+	}
+
 	wi.OutgoingHistory = applyResult.OutgoingHistory
 
 	if applyResult.ContinuedAsNew {

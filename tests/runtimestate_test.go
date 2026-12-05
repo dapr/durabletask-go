@@ -1617,6 +1617,93 @@ func Test_CreateDetachedWorkflow_MissingInstanceID_Errors(t *testing.T) {
 	assert.Empty(t, state.PendingMessages)
 }
 
+// A worker that fails to match a recorded detached spawn on replay (for
+// example an SDK replaying a rerun under a new caller instance ID) sends the
+// CreateDetachedWorkflow action again. The applier must not record a second
+// event or start a second instance for an action ID history already holds.
+func Test_CreateDetachedWorkflow_AlreadyInHistory_Dropped(t *testing.T) {
+	detachedAction := func(id int32, instanceID string) *protos.WorkflowAction {
+		return &protos.WorkflowAction{
+			Id: id,
+			WorkflowActionType: &protos.WorkflowAction_CreateDetachedWorkflow{
+				CreateDetachedWorkflow: &protos.CreateDetachedWorkflowAction{
+					InstanceId: instanceID,
+					Name:       "Spawned",
+				},
+			},
+		}
+	}
+	history := func(events ...*protos.HistoryEvent) []*protos.HistoryEvent {
+		return append([]*protos.HistoryEvent{{
+			EventId:   -1,
+			Timestamp: timestamppb.Now(),
+			EventType: &protos.HistoryEvent_ExecutionStarted{
+				ExecutionStarted: &protos.ExecutionStartedEvent{
+					Name:             "Caller",
+					WorkflowInstance: &protos.WorkflowInstance{InstanceId: "caller"},
+				},
+			},
+		}}, events...)
+	}
+	recorded := &protos.HistoryEvent{
+		EventId:   1,
+		Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_DetachedWorkflowInstanceCreated{
+			DetachedWorkflowInstanceCreated: &protos.DetachedWorkflowInstanceCreatedEvent{InstanceId: "orig"},
+		},
+	}
+
+	tests := map[string]struct {
+		history    []*protos.HistoryEvent
+		actions    []*protos.WorkflowAction
+		expSpawned []string
+		expDropped []int32
+	}{
+		"different instance ID": {
+			history:    history(recorded),
+			actions:    []*protos.WorkflowAction{detachedAction(1, "other")},
+			expDropped: []int32{1},
+		},
+		"same instance ID": {
+			history:    history(recorded),
+			actions:    []*protos.WorkflowAction{detachedAction(1, "orig")},
+			expDropped: []int32{1},
+		},
+		"new spawn next to a recorded one": {
+			history:    history(recorded),
+			actions:    []*protos.WorkflowAction{detachedAction(1, "other"), detachedAction(2, "fresh")},
+			expSpawned: []string{"fresh"},
+			expDropped: []int32{1},
+		},
+		"same ID twice in one batch": {
+			history:    history(),
+			actions:    []*protos.WorkflowAction{detachedAction(1, "first"), detachedAction(1, "second")},
+			expSpawned: []string{"first"},
+			expDropped: []int32{1},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			state := runtimestate.NewWorkflowRuntimeState("caller", nil, tc.history)
+
+			result, err := runtimestate.NewApplier("caller-app", "").Actions(state, nil, tc.actions, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expDropped, result.DroppedDetachedIDs)
+
+			var spawned, created []string
+			for _, msg := range state.PendingMessages {
+				spawned = append(spawned, msg.GetTargetInstanceId())
+			}
+			for _, e := range state.NewEvents {
+				created = append(created, e.GetDetachedWorkflowInstanceCreated().GetInstanceId())
+			}
+			assert.Equal(t, tc.expSpawned, spawned)
+			assert.Equal(t, tc.expSpawned, created)
+		})
+	}
+}
+
 func Test_SendEvent(t *testing.T) {
 	expectedInstanceID := "xyz"
 	expectedEventName := "MyEvent"

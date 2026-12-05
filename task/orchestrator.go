@@ -1,11 +1,13 @@
 package task
 
 import (
+	"cmp"
 	"container/list"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +30,11 @@ import (
 // may be absent from histories produced by prior releases (see
 // dropOptionalExternalEventTimerAt).
 var externalEventIndefiniteFireAt = time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+
+type recordedDetachedSpawn struct {
+	eventID    int32
+	instanceID string
+}
 
 // Workflow is the functional interface for workflow functions.
 type Workflow func(ctx *WorkflowContext) (any, error)
@@ -72,6 +79,19 @@ type WorkflowContext struct {
 	// action sequence. Reset by start() each replay so the same workflow
 	// code path always produces the same IDs.
 	defaultDetachedWorkflowCounter int32
+
+	// recordedDetachedIDs holds the instance IDs of the detached workflows
+	// already spawned according to past history, in order. The Nth
+	// ScheduleNewDetachedWorkflow call of an execution returns the Nth
+	// recorded ID, so a replay under a different caller instance ID (a
+	// rerun) keeps referring to the instance that actually exists.
+	//
+	// A recorded spawn is only handed to a call whose sequence number has
+	// reached the event's ID. An event with a higher ID belongs to a later
+	// call: the spawn in between is missing from history (its dispatch
+	// failed and is being retried), so the earlier call is still new.
+	recordedDetached  []recordedDetachedSpawn
+	detachedCallIndex int
 }
 
 // callChildWorkflowOptions is a struct that holds the options for the CallChildWorkflow workflow method.
@@ -203,6 +223,29 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 	ctx.historyIndex = 0
 	ctx.sequenceNumber = 0
 	ctx.defaultDetachedWorkflowCounter = 0
+	ctx.detachedCallIndex = 0
+	ctx.recordedDetached = nil
+	for _, e := range ctx.oldEvents {
+		dw := e.GetDetachedWorkflowInstanceCreated()
+		if dw == nil {
+			continue
+		}
+		// A repeated event ID is a duplicate left by a worker that sent the
+		// spawn twice. Only the first one stands for a call.
+		if slices.ContainsFunc(ctx.recordedDetached, func(r recordedDetachedSpawn) bool {
+			return r.eventID == e.GetEventId()
+		}) {
+			continue
+		}
+		ctx.recordedDetached = append(ctx.recordedDetached, recordedDetachedSpawn{
+			eventID:    e.GetEventId(),
+			instanceID: dw.GetInstanceId(),
+		})
+	}
+	// A retried partial dispatch records an earlier spawn after a later one.
+	slices.SortStableFunc(ctx.recordedDetached, func(a, b recordedDetachedSpawn) int {
+		return cmp.Compare(a.eventID, b.eventID)
+	})
 	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
 
@@ -222,6 +265,14 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 			if api.IsUnsupportedVersionError(err) {
 				ctx.setVersionNotRegistered()
 				break
+			}
+			// A replay failure can surface after the workflow function already
+			// returned, for example when a spawn-then-return workflow no longer
+			// matches its history. The failure replaces the queued completion.
+			for id, a := range ctx.pendingActions {
+				if a.GetCompleteWorkflow() != nil {
+					delete(ctx.pendingActions, id)
+				}
 			}
 			ctx.setFailed(err)
 			break

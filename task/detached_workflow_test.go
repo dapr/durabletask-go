@@ -248,3 +248,195 @@ func TestOnDetachedWorkflowCreated_NondeterministicReplay_Errors(t *testing.T) {
 	assert.Contains(t, err.Error(), "spawned-mismatch")
 	assert.Contains(t, err.Error(), "42")
 }
+
+func evDetachedCreated(id int32, instanceID string) *protos.HistoryEvent {
+	return &protos.HistoryEvent{
+		EventId:   id,
+		Timestamp: timestamppb.Now(),
+		EventType: &protos.HistoryEvent_DetachedWorkflowInstanceCreated{
+			DetachedWorkflowInstanceCreated: &protos.DetachedWorkflowInstanceCreatedEvent{
+				InstanceId: instanceID,
+			},
+		},
+	}
+}
+
+// A rerun replays the caller's history under a new instance ID. Spawns
+// already in history must hand back their recorded IDs and must not be
+// re-emitted; spawns past the recorded ones are new.
+func TestScheduleNewWorkflow_ReplayReturnsRecordedInstanceIDs(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for _, opts := range [][]DetachedWorkflowOptions{
+			nil,
+			{WithDetachedWorkflowInstanceID("explicit-new")},
+			nil,
+		} {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned", opts...)
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "rerun", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(0, "original-0"),
+		evDetachedCreated(1, "explicit-original"),
+	}, nil)
+	actions := ctx.start()
+
+	// The third spawn is new: it keeps the default-ID counter of this
+	// execution, which the first (default-ID) spawn already advanced.
+	assert.Equal(t, []api.InstanceID{"original-0", "explicit-original", "rerun-1"}, got)
+
+	require.Len(t, actions, 2)
+	var detached []string
+	for _, a := range actions {
+		assert.Nil(t, a.GetCompleteWorkflow(), "replay must not fail the workflow")
+		if d := a.GetCreateDetachedWorkflow(); d != nil {
+			detached = append(detached, d.GetInstanceId())
+		}
+	}
+	assert.Equal(t, []string{"rerun-1"}, detached)
+}
+
+// The replayed call returns the recorded instance ID, so only the recorded
+// workflow name reveals that the code now makes a different call there.
+func TestOnDetachedWorkflowCreated_NameMismatch_Errors(t *testing.T) {
+	ctx := newTestContext(t)
+
+	_, err := ctx.ScheduleNewDetachedWorkflow("audit", WithDetachedWorkflowInstanceID("spawned"))
+	require.NoError(t, err)
+
+	created := evDetachedCreated(0, "spawned")
+	created.GetDetachedWorkflowInstanceCreated().Name = "notify"
+	err = ctx.processEvent(created)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "notify")
+	assert.Contains(t, err.Error(), "audit")
+	assert.Len(t, ctx.pendingActions, 1)
+
+	// A history written before the name was recorded still replays.
+	require.NoError(t, ctx.processEvent(evDetachedCreated(0, "spawned")))
+	assert.Empty(t, ctx.pendingActions)
+}
+
+// A first turn whose remote dispatches partly failed is saved without the
+// spawns that failed. The call for a missing spawn must stay a new spawn and
+// must not take the ID recorded for a later call.
+func TestScheduleNewWorkflow_ReplayWithMissingEarlierSpawn(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "caller", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(1, "caller-1"),
+	}, nil)
+	actions := ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"caller-0", "caller-1"}, got)
+	var detached []string
+	for _, a := range actions {
+		assert.Nil(t, a.GetCompleteWorkflow(), "replay must not fail the workflow")
+		if d := a.GetCreateDetachedWorkflow(); d != nil {
+			detached = append(detached, d.GetInstanceId())
+		}
+	}
+	assert.Equal(t, []string{"caller-0"}, detached)
+}
+
+// A duplicate event for an event ID stands for the same call as the first.
+func TestScheduleNewWorkflow_ReplayIgnoresDuplicateEventID(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "rerun", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(0, "original-0"),
+		evDetachedCreated(0, "duplicate"),
+		evDetachedCreated(1, "original-1"),
+	}, nil)
+	ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"original-0", "original-1"}, got)
+}
+
+// A workflow that spawns and returns has queued its completion before the
+// recorded spawn is checked. A mismatch must still fail it.
+func TestScheduleNewWorkflow_ReplayFailureReplacesQueuedCompletion(t *testing.T) {
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		_, err := ctx.ScheduleNewDetachedWorkflow("audit")
+		return "done", err
+	}))
+
+	created := evDetachedCreated(0, "caller-0")
+	created.GetDetachedWorkflowInstanceCreated().Name = "notify"
+	ctx := NewWorkflowContext(r, "caller", []*protos.HistoryEvent{evExecutionStarted("wf"), created}, nil)
+	actions := ctx.start()
+
+	var statuses []protos.OrchestrationStatus
+	for _, a := range actions {
+		if c := a.GetCompleteWorkflow(); c != nil {
+			statuses = append(statuses, c.GetWorkflowStatus())
+		}
+	}
+	assert.Equal(t, []protos.OrchestrationStatus{protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED}, statuses)
+}
+
+// A retried partial dispatch records the earlier spawn after the later one.
+func TestScheduleNewWorkflow_ReplayWithSpawnsRecordedOutOfOrder(t *testing.T) {
+	var got []api.InstanceID
+	r := NewTaskRegistry()
+	require.NoError(t, r.AddWorkflowN("wf", func(ctx *WorkflowContext) (any, error) {
+		got = got[:0]
+		for range 2 {
+			id, err := ctx.ScheduleNewDetachedWorkflow("spawned")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, id)
+		}
+		return nil, ctx.CallActivity("act").Await(nil)
+	}))
+
+	ctx := NewWorkflowContext(r, "rerun", []*protos.HistoryEvent{
+		evExecutionStarted("wf"),
+		evDetachedCreated(1, "original-1"),
+		evDetachedCreated(0, "original-0"),
+	}, nil)
+	actions := ctx.start()
+
+	assert.Equal(t, []api.InstanceID{"original-0", "original-1"}, got)
+	for _, a := range actions {
+		assert.Nil(t, a.GetCompleteWorkflow(), "replay must not fail the workflow")
+		assert.Nil(t, a.GetCreateDetachedWorkflow())
+	}
+}
