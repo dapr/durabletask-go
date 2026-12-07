@@ -167,6 +167,12 @@ func WithRawChildWorkflowInput(input *wrapperspb.StringValue) ChildWorkflowOptio
 	return ChildWorkflowOption(task.WithRawChildWorkflowInput(input))
 }
 
+// WithChildWorkflowInheritedTags names tags of the calling workflow that the
+// child workflow starts with too. See task.WithChildWorkflowInheritedTags.
+func WithChildWorkflowInheritedTags(names ...string) ChildWorkflowOption {
+	return ChildWorkflowOption(task.WithChildWorkflowInheritedTags(names...))
+}
+
 // WithChildWorkflowInstanceID is a functional option type for the
 // CallChildWorkflow workflow method that specifies the instance ID of the
 // child-workflow.
