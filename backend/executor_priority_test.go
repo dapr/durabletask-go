@@ -44,11 +44,9 @@ func TestGrpcExecutor_StartInstancePriority(t *testing.T) {
 	ctx := t.Context()
 
 	for name, priority := range map[string]*protos.Priority{
-		"unset":       nil,
-		"level only":  {PriorityLevel: priorityCritical.Enum()},
-		"weight only": {FairnessWeight: new(uint32(300))},
-		"both":        {PriorityLevel: priorityLow.Enum(), FairnessWeight: new(uint32(5))},
-		"weight 0":    {PriorityLevel: priorityLow.Enum(), FairnessWeight: new(uint32(0))},
+		"unset":    nil,
+		"critical": {PriorityLevel: priorityCritical.Enum()},
+		"low":      {PriorityLevel: priorityLow.Enum()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			be := new(captureBackend)
@@ -59,7 +57,6 @@ func TestGrpcExecutor_StartInstancePriority(t *testing.T) {
 			started := be.created.StartEvent.GetExecutionStarted()
 			require.NotNil(t, started)
 			assert.Equal(t, priority.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
-			assert.Equal(t, priority.GetFairnessWeight(), started.GetPriority().GetFairnessWeight())
 			assert.Equal(t, priority == nil, started.GetPriority() == nil)
 			if priority != nil {
 				assert.NotSame(t, priority, started.GetPriority(), "a copy, not the caller's message")
@@ -71,7 +68,7 @@ func TestGrpcExecutor_StartInstancePriority(t *testing.T) {
 func TestBackendClient_ScheduleNewWorkflowPriority(t *testing.T) {
 	for name, priority := range map[string]*protos.Priority{
 		"unset": nil,
-		"both":  {PriorityLevel: priorityHigh.Enum(), FairnessWeight: new(uint32(7))},
+		"high":  {PriorityLevel: priorityHigh.Enum()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			be := new(captureBackend)
@@ -84,7 +81,6 @@ func TestBackendClient_ScheduleNewWorkflowPriority(t *testing.T) {
 			started := be.created.StartEvent.GetExecutionStarted()
 			require.NotNil(t, started)
 			assert.Equal(t, priority.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
-			assert.Equal(t, priority.GetFairnessWeight(), started.GetPriority().GetFairnessWeight())
 			assert.Equal(t, priority == nil, started.GetPriority() == nil)
 			if priority != nil {
 				assert.NotSame(t, priority, started.GetPriority(), "a copy, not the caller's message")
@@ -95,25 +91,18 @@ func TestBackendClient_ScheduleNewWorkflowPriority(t *testing.T) {
 
 func TestBackendClient_WithPriority(t *testing.T) {
 	be := new(captureBackend)
-	_, err := NewTaskHubClient(be).ScheduleNewWorkflow(t.Context(), "wf", api.WithPriority(priorityHigh, 7))
+	_, err := NewTaskHubClient(be).ScheduleNewWorkflow(t.Context(), "wf", api.WithPriority(priorityHigh))
 	require.NoError(t, err)
 	started := be.created.StartEvent.GetExecutionStarted()
 	assert.Equal(t, priorityHigh, started.GetPriority().GetPriorityLevel())
-	assert.Equal(t, uint32(7), started.GetPriority().GetFairnessWeight())
 
-	_, err = NewTaskHubClient(be).ScheduleNewWorkflow(t.Context(), "wf", api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED, 0))
+	_, err = NewTaskHubClient(be).ScheduleNewWorkflow(t.Context(), "wf", api.WithPriority(protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED))
 	require.NoError(t, err)
 	assert.Nil(t, be.created.StartEvent.GetExecutionStarted().GetPriority())
-
-	be.created = nil
-	_, err = NewTaskHubClient(be).ScheduleNewWorkflow(t.Context(), "wf", api.WithPriority(priorityLow, 1001))
-	require.ErrorContains(t, err, "between 1 and 1000")
-	assert.Nil(t, be.created, "nothing is stored")
 }
 
 func TestGrpcExecutor_StartInstanceRejectsBadPriority(t *testing.T) {
 	for name, priority := range map[string]*protos.Priority{
-		"weight 1001":   {FairnessWeight: new(uint32(1001))},
 		"unknown level": {PriorityLevel: protos.PriorityLevel(42).Enum()},
 	} {
 		t.Run(name, func(t *testing.T) {

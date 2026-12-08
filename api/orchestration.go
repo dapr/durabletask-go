@@ -94,36 +94,29 @@ func WithRawInput(rawInput *wrapperspb.StringValue) NewWorkflowOptions {
 	}
 }
 
-// WithPriority sets the caller's priority level and fairness weight. An
-// unspecified level or a zero weight leaves that field unset.
-func WithPriority(level protos.PriorityLevel, weight uint32) NewWorkflowOptions {
+// WithPriority sets the caller's priority level.
+func WithPriority(level protos.PriorityLevel) NewWorkflowOptions {
 	return func(req *protos.CreateInstanceRequest) error {
-		if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && weight == 0 {
-			return nil
-		}
-		p := new(protos.Priority)
-		if level != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
-			p.PriorityLevel = level.Enum()
-		}
-		if weight > 0 {
-			p.FairnessWeight = &weight
-		}
-		req.Priority = p
+		req.Priority = NewPriority(level)
 		return nil
 	}
 }
 
-// ValidatePriority rejects a level the enum does not have and a fairness
-// weight above 1000. A weight of 0 means unset.
+// NewPriority builds a Priority from a level, or nil for an unspecified level.
+func NewPriority(level protos.PriorityLevel) *protos.Priority {
+	if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+		return nil
+	}
+	return &protos.Priority{PriorityLevel: level.Enum()}
+}
+
+// ValidatePriority rejects a level the enum does not have.
 func ValidatePriority(p *protos.Priority) error {
 	if p == nil {
 		return nil
 	}
 	if _, ok := protos.PriorityLevel_name[int32(p.GetPriorityLevel())]; !ok {
 		return fmt.Errorf("unknown priority level %d", p.GetPriorityLevel())
-	}
-	if p.GetFairnessWeight() > 1000 {
-		return fmt.Errorf("fairness weight %d must be between 1 and 1000", p.GetFairnessWeight())
 	}
 	return nil
 }
