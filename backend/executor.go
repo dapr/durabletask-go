@@ -275,10 +275,13 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 		deliver(nil, api.ErrTaskCancelled)
 	})
 
-	wait.setDeregister(g.backend.OnWorkflowTaskCompletion(req, deliver))
 	wait.setStop(context.AfterFunc(ctx, func() {
 		deliver(nil, ctx.Err())
 	}))
+	wait.setDeregister(g.backend.OnWorkflowTaskCompletion(req, deliver))
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := g.dispatchWorkflowWorkItem(ctx, iid, workItem); err != nil {
 		g.logger.Warnf("%s: context canceled before dispatching workflow work item", iid)
@@ -344,10 +347,13 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 		deliver(nil, api.ErrTaskCancelled)
 	})
 
-	wait.setDeregister(g.backend.OnActivityCompletion(req, deliver))
 	wait.setStop(context.AfterFunc(ctx, func() {
 		deliver(nil, ctx.Err())
 	}))
+	wait.setDeregister(g.backend.OnActivityCompletion(req, deliver))
+	if ctx.Err() != nil {
+		return
+	}
 
 	select {
 	case <-ctx.Done():
