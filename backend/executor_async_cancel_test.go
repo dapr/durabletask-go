@@ -32,7 +32,8 @@ func (b *blockingCallbackBackend) OnActivityCompletion(*protos.ActivityRequest, 
 }
 
 // A cancelled context must settle the wait while the backend is still
-// registering the completion callback.
+// registering the completion callback, and nothing is dispatched once
+// registration returns.
 func Test_executeAsync_cancelDuringRegistration(t *testing.T) {
 	tests := map[string]func(*grpcExecutor, context.Context, func(error)){
 		"workflow": func(g *grpcExecutor, ctx context.Context, done func(error)) {
@@ -56,7 +57,6 @@ func Test_executeAsync_cancelDuringRegistration(t *testing.T) {
 				registering: make(chan struct{}),
 				release:     make(chan struct{}),
 			}
-			t.Cleanup(func() { close(be.release) })
 			g := &grpcExecutor{
 				workItemQueue:     make(chan *protos.WorkItem, 1),
 				pendingWorkflows:  newPendingTasks(),
@@ -69,7 +69,11 @@ func Test_executeAsync_cancelDuringRegistration(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
 			errCh := make(chan error, 1)
-			go execute(g, ctx, func(err error) { errCh <- err })
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				execute(g, ctx, func(err error) { errCh <- err })
+			}()
 
 			<-be.registering
 			cancel()
@@ -79,6 +83,14 @@ func Test_executeAsync_cancelDuringRegistration(t *testing.T) {
 				require.ErrorIs(t, err, context.Canceled)
 			case <-time.After(5 * time.Second):
 				require.Fail(t, "the wait did not settle while registration was blocked")
+			}
+
+			close(be.release)
+			<-returned
+			select {
+			case wi := <-g.workItemQueue:
+				require.Failf(t, "work item dispatched after cancellation", "%v", wi)
+			default:
 			}
 		})
 	}
