@@ -28,7 +28,8 @@ func TestCallPriorityOptions(t *testing.T) {
 		ctx.CallActivity("A", WithActivityPriority(PriorityLevelCritical))
 		ctx.CallChildWorkflow("Child", WithChildWorkflowPriority(PriorityLevelBackground))
 		ctx.CallActivity("B")
-		return nil, nil
+		_, err := ctx.ScheduleNewDetachedWorkflow("Detached", WithDetachedWorkflowPriority(PriorityLevelLow))
+		return nil, err
 	}))
 
 	started := &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{
@@ -44,11 +45,14 @@ func TestCallPriorityOptions(t *testing.T) {
 			levels[a.GetScheduleTask().GetName()] = a.GetScheduleTask().GetPriority().GetPriorityLevel()
 		case a.GetCreateChildWorkflow() != nil:
 			levels[a.GetCreateChildWorkflow().GetName()] = a.GetCreateChildWorkflow().GetPriority().GetPriorityLevel()
+		case a.GetCreateDetachedWorkflow() != nil:
+			levels[a.GetCreateDetachedWorkflow().GetName()] = a.GetCreateDetachedWorkflow().GetPriority().GetPriorityLevel()
 		}
 	}
 	assert.Equal(t, map[string]protos.PriorityLevel{
-		"A":     protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
-		"Child": protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
-		"B":     protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED,
+		"A":        protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL,
+		"Child":    protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND,
+		"B":        protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED,
+		"Detached": protos.PriorityLevel_PRIORITY_LEVEL_LOW,
 	}, levels)
 }

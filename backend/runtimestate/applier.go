@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/helpers"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend/runtimestate/dedup"
@@ -139,7 +140,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 									ExecutionId: wrapperspb.String(uuid.New().String()),
 								},
 								ParentTraceContext: newParentTraceContext,
-								Priority:           clonePriority(s.StartEvent.Priority),
+								Priority:           api.ResolvePriority(s.StartEvent.Priority, nil),
 								// Tags describe the instance, not one
 								// execution of it, so the next execution
 								// keeps them.
@@ -273,7 +274,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						Input:                   scheduleTask.Input,
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: scheduleTask.HistoryPropagationScope,
-						Priority:                clonePriority(scheduleTask.Priority),
+						Priority:                api.ResolvePriority(scheduleTask.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -321,7 +322,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						HistoryPropagationScope: createSO.HistoryPropagationScope,
 						RetryParentInstanceInfo: createSO.GetRetryParentInstanceInfo(),
 						Tags:                    tags,
-						Priority:                clonePriority(createSO.Priority),
+						Priority:                api.ResolvePriority(createSO.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -342,7 +343,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: wrapperspb.String(uuid.New().String()),
 						},
 						ParentTraceContext: currentTraceContext,
-						Priority:           mergePriority(createSO.Priority, s.StartEvent.Priority),
+						Priority:           api.ResolvePriority(createSO.Priority, s.StartEvent.Priority),
 						Tags:               maps.Clone(tags),
 					},
 				},
@@ -378,6 +379,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 				return result, fmt.Errorf("CreateDetachedWorkflowAction requires an instance ID")
 			}
 
+			priority := api.ResolvePriority(createDetached.Priority, nil)
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
@@ -386,6 +388,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						InstanceId: createDetached.InstanceId,
 						Name:       createDetached.Name,
 						Version:    createDetached.Version,
+						Priority:   priority,
 					},
 				},
 				Router: action.Router,
@@ -442,6 +445,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: executionID,
 						},
 						ParentTraceContext: traceContext,
+						Priority:           proto.CloneOf(priority),
 						// ParentInstance is intentionally left nil: the
 						// detached workflow has no parent linkage.
 					},
@@ -539,13 +543,6 @@ func parentInstanceInfo(parentNamespace string, action *protos.WorkflowAction, s
 	return pi
 }
 
-func clonePriority(p *protos.Priority) *protos.Priority {
-	if p == nil {
-		return nil
-	}
-	return proto.Clone(p).(*protos.Priority)
-}
-
 // inheritedTags is the values in parent of the tags names lists, in a new map.
 // Nil when parent has none of them.
 func inheritedTags(parent map[string]string, names []string) map[string]string {
@@ -561,12 +558,4 @@ func inheritedTags(parent map[string]string, names []string) map[string]string {
 		tags[name] = value
 	}
 	return tags
-}
-
-// mergePriority is the call's priority for a child, else the parent's.
-func mergePriority(call, parent *protos.Priority) *protos.Priority {
-	if call.GetPriorityLevel() == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
-		return clonePriority(parent)
-	}
-	return clonePriority(call)
 }

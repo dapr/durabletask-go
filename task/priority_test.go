@@ -126,3 +126,26 @@ func TestCallChildWorkflow_Priority(t *testing.T) {
 		assert.Contains(t, ct.failureDetails.GetErrorMessage(), "unknown priority level")
 	})
 }
+
+func TestScheduleNewDetachedWorkflow_Priority(t *testing.T) {
+	t.Run("a level", func(t *testing.T) {
+		ctx := newTestContext(t)
+		_, err := ctx.ScheduleNewDetachedWorkflow(dummyWorkflow, WithDetachedWorkflowPriority(protos.PriorityLevel_PRIORITY_LEVEL_LOW))
+		require.NoError(t, err)
+		assert.Equal(t, protos.PriorityLevel_PRIORITY_LEVEL_LOW, onlyAction(t, ctx).GetCreateDetachedWorkflow().GetPriority().GetPriorityLevel())
+	})
+
+	t.Run("without the option", func(t *testing.T) {
+		ctx := newTestContext(t)
+		_, err := ctx.ScheduleNewDetachedWorkflow(dummyWorkflow)
+		require.NoError(t, err)
+		assert.Nil(t, onlyAction(t, ctx).GetCreateDetachedWorkflow().GetPriority())
+	})
+
+	t.Run("an unknown level fails the call", func(t *testing.T) {
+		ctx := newTestContext(t)
+		_, err := ctx.ScheduleNewDetachedWorkflow(dummyWorkflow, WithDetachedWorkflowPriority(protos.PriorityLevel(42)))
+		require.ErrorContains(t, err, "unknown priority level")
+		assert.Empty(t, ctx.pendingActions)
+	})
+}

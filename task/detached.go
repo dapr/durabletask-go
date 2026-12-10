@@ -24,6 +24,7 @@ type scheduleNewWorkflowOptions struct {
 	parentTraceContext      *protos.TraceContext
 	targetAppID             *string
 	targetAppNamespace      *string
+	priority                *protos.Priority
 }
 
 // DetachedWorkflowOptions is the interface for options passed to
@@ -109,6 +110,19 @@ func WithDetachedWorkflowAppNamespace(namespace string) DetachedWorkflowOptionsF
 	}
 }
 
+// WithDetachedWorkflowPriority sets the detached workflow's level. Unset, it
+// inherits nothing from the caller.
+func WithDetachedWorkflowPriority(level protos.PriorityLevel) DetachedWorkflowOptionsFunc {
+	return func(opts *scheduleNewWorkflowOptions) error {
+		p, err := api.NewPriority(level)
+		if err != nil {
+			return err
+		}
+		opts.priority = p
+		return nil
+	}
+}
+
 // ScheduleNewDetachedWorkflow schedules a new, fully decoupled workflow instance
 // from the calling workflow. Unlike CallChildWorkflow, the spawned
 // workflow has no parent linkage: its history's ExecutionStartedEvent
@@ -159,6 +173,7 @@ func (ctx *WorkflowContext) ScheduleNewDetachedWorkflow(workflow any, opts ...De
 				Input:                   options.rawInput,
 				ScheduledStartTimestamp: options.scheduledStartTimestamp,
 				ParentTraceContext:      options.parentTraceContext,
+				Priority:                options.priority,
 			},
 		},
 	}
