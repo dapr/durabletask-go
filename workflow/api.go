@@ -49,7 +49,22 @@ func WithStartTime(startTime time.Time) NewWorkflowOptions {
 type (
 	Ordering              = api.Ordering
 	OrderingFailurePolicy = api.OrderingFailurePolicy
+	PriorityLevel         = protos.PriorityLevel
 )
+
+const (
+	PriorityLevelUnspecified = protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED
+	PriorityLevelCritical    = protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL
+	PriorityLevelHigh        = protos.PriorityLevel_PRIORITY_LEVEL_HIGH
+	PriorityLevelNormal      = protos.PriorityLevel_PRIORITY_LEVEL_NORMAL
+	PriorityLevelLow         = protos.PriorityLevel_PRIORITY_LEVEL_LOW
+	PriorityLevelBackground  = protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND
+)
+
+// WithPriority starts the workflow at a priority level.
+func WithPriority(level PriorityLevel) NewWorkflowOptions {
+	return NewWorkflowOptions(api.WithPriority(level))
+}
 
 const (
 	OrderingFailurePolicyContinue = api.OrderingFailurePolicyContinue

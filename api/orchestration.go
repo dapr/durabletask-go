@@ -94,36 +94,49 @@ func WithRawInput(rawInput *wrapperspb.StringValue) NewWorkflowOptions {
 	}
 }
 
-// WithPriority sets the caller's priority level and fairness weight. An
-// unspecified level or a zero weight leaves that field unset.
-func WithPriority(level protos.PriorityLevel, weight uint32) NewWorkflowOptions {
+// WithPriority sets the caller's priority level.
+func WithPriority(level protos.PriorityLevel) NewWorkflowOptions {
 	return func(req *protos.CreateInstanceRequest) error {
-		if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && weight == 0 {
-			return nil
-		}
-		p := new(protos.Priority)
-		if level != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
-			p.PriorityLevel = level.Enum()
-		}
-		if weight > 0 {
-			p.FairnessWeight = &weight
+		p, err := NewPriority(level)
+		if err != nil {
+			return err
 		}
 		req.Priority = p
 		return nil
 	}
 }
 
-// ValidatePriority rejects a level the enum does not have and a fairness
-// weight above 1000. A weight of 0 means unset.
+// NewPriority builds a Priority from a level, nil for an unspecified level, and
+// rejects a level the enum does not have.
+func NewPriority(level protos.PriorityLevel) (*protos.Priority, error) {
+	if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+		return nil, nil
+	}
+	p := &protos.Priority{PriorityLevel: level.Enum()}
+	if err := ValidatePriority(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ResolvePriority is the call's priority, else the parent's. A level the enum
+// does not have counts as unset, on either.
+func ResolvePriority(call, parent *protos.Priority) *protos.Priority {
+	for _, p := range []*protos.Priority{call, parent} {
+		if p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && ValidatePriority(p) == nil {
+			return proto.CloneOf(p)
+		}
+	}
+	return nil
+}
+
+// ValidatePriority rejects a level the enum does not have.
 func ValidatePriority(p *protos.Priority) error {
 	if p == nil {
 		return nil
 	}
 	if _, ok := protos.PriorityLevel_name[int32(p.GetPriorityLevel())]; !ok {
 		return fmt.Errorf("unknown priority level %d", p.GetPriorityLevel())
-	}
-	if p.GetFairnessWeight() > 1000 {
-		return fmt.Errorf("fairness weight %d must be between 1 and 1000", p.GetFairnessWeight())
 	}
 	return nil
 }

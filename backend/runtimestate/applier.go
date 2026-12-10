@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/helpers"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend/runtimestate/dedup"
@@ -144,7 +145,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 									ExecutionId: wrapperspb.String(uuid.New().String()),
 								},
 								ParentTraceContext: newParentTraceContext,
-								Priority:           clonePriority(s.StartEvent.Priority),
+								Priority:           api.ResolvePriority(s.StartEvent.Priority, nil),
 								// Tags describe the instance, not one
 								// execution of it, so the next execution
 								// keeps them.
@@ -278,6 +279,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						Input:                   scheduleTask.Input,
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: scheduleTask.HistoryPropagationScope,
+						Priority:                api.ResolvePriority(scheduleTask.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -325,6 +327,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						HistoryPropagationScope: createSO.HistoryPropagationScope,
 						RetryParentInstanceInfo: createSO.GetRetryParentInstanceInfo(),
 						Tags:                    tags,
+						Priority:                api.ResolvePriority(createSO.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -345,7 +348,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: wrapperspb.String(uuid.New().String()),
 						},
 						ParentTraceContext: currentTraceContext,
-						Priority:           clonePriority(s.StartEvent.Priority),
+						Priority:           api.ResolvePriority(createSO.Priority, s.StartEvent.Priority),
 						Tags:               maps.Clone(tags),
 					},
 				},
@@ -391,6 +394,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 				continue
 			}
 
+			priority := api.ResolvePriority(createDetached.Priority, nil)
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
@@ -399,6 +403,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						InstanceId: createDetached.InstanceId,
 						Name:       createDetached.Name,
 						Version:    createDetached.Version,
+						Priority:   priority,
 					},
 				},
 				Router: action.Router,
@@ -455,6 +460,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: executionID,
 						},
 						ParentTraceContext: traceContext,
+						Priority:           proto.CloneOf(priority),
 						// ParentInstance is intentionally left nil: the
 						// detached workflow has no parent linkage.
 					},
@@ -550,13 +556,6 @@ func parentInstanceInfo(parentNamespace string, action *protos.WorkflowAction, s
 		pi.AppNamespace = ptr.Of(parentNamespace)
 	}
 	return pi
-}
-
-func clonePriority(p *protos.Priority) *protos.Priority {
-	if p == nil {
-		return nil
-	}
-	return proto.Clone(p).(*protos.Priority)
 }
 
 // ponytail: linear scan per detached action; build an ID set once per

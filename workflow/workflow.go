@@ -180,6 +180,11 @@ func WithChildWorkflowInstanceID(instanceID string) ChildWorkflowOption {
 	return ChildWorkflowOption(task.WithChildWorkflowInstanceID(instanceID))
 }
 
+// WithChildWorkflowPriority sets the child's level, else it inherits the parent's.
+func WithChildWorkflowPriority(level PriorityLevel) ChildWorkflowOption {
+	return ChildWorkflowOption(task.WithChildWorkflowPriority(level))
+}
+
 func WithChildWorkflowRetryPolicy(policy *RetryPolicy) ChildWorkflowOption {
 	return ChildWorkflowOption(task.WithChildWorkflowRetryPolicy(&task.RetryPolicy{
 		MaxAttempts:          policy.MaxAttempts,

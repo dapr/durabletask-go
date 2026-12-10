@@ -50,6 +50,11 @@ func WithActivityRetryPolicy(policy *RetryPolicy) CallActivityOption {
 	return CallActivityOption(task.WithActivityRetryPolicy((*task.RetryPolicy)(policy)))
 }
 
+// WithActivityPriority sets the activity's level, else it inherits the workflow's.
+func WithActivityPriority(level PriorityLevel) CallActivityOption {
+	return CallActivityOption(task.WithActivityPriority(level))
+}
+
 // ActivityContext is the context parameter type for activity implementations.
 type ActivityContext task.ActivityContext
 
