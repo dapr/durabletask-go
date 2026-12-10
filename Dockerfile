@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26 AS build
+FROM golang:1.27 AS build
 
 COPY . /root
 WORKDIR /root

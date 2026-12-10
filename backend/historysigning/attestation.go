@@ -168,6 +168,29 @@ func PayloadSignatureInput(payloadBytes []byte) []byte {
 	return d[:]
 }
 
+// signedAttestation is the wrapper shared by child and activity attestations.
+type signedAttestation interface {
+	GetPayload() []byte
+	GetSignature() []byte
+	GetAlgorithm() protos.SignatureAlgorithm
+}
+
+// VerifyAttestationSignature checks the attestation's declared algorithm
+// against the key type of the signer certificate, then the signature over
+// sha256(payload). It does not check the payload fields or the certificate's
+// chain of trust. VerifyChildAttestation and VerifyActivityAttestation call
+// it; callers that check an attestation's signature on its own must use it
+// too, so the algorithm check is never skipped.
+func VerifyAttestationSignature(s *signer.Signer, att signedAttestation, signerCertDER []byte) error {
+	if err := checkChainSignatureAlgorithm(att.GetAlgorithm(), signerCertDER); err != nil {
+		return err
+	}
+	if err := s.VerifySignature(PayloadSignatureInput(att.GetPayload()), att.GetSignature(), signerCertDER); err != nil {
+		return fmt.Errorf("attestation signature verification failed: %w", err)
+	}
+	return nil
+}
+
 // --- Child workflow attestations ---
 
 // ChildAttestationInput carries everything BuildChildAttestation needs.
@@ -245,9 +268,15 @@ func BuildChildAttestation(s *signer.Signer, in ChildAttestationInput) (*protos.
 		return nil, nil, errors.New("signer cert rotated mid-build; retry")
 	}
 
+	alg, err := chainSignatureAlgorithm(certChainDER)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	return &protos.ChildCompletionAttestation{
 		Payload:   payloadBytes,
 		Signature: sig,
+		Algorithm: alg,
 	}, certChainDER, nil
 }
 
@@ -350,8 +379,8 @@ func VerifyChildAttestation(opts VerifyChildOptions) (*protos.ChildCompletionAtt
 	// (potentially expensive) chain-of-trust check so that an invalid
 	// signature short-circuits without paying trust validation cost. This
 	// matches the order used by VerifyChain in verify.go.
-	if err := opts.Signer.VerifySignature(PayloadSignatureInput(opts.Attestation.GetPayload()), opts.Attestation.GetSignature(), opts.SignerCertDER); err != nil {
-		return nil, fmt.Errorf("attestation signature verification failed: %w", err)
+	if err := VerifyAttestationSignature(opts.Signer, opts.Attestation, opts.SignerCertDER); err != nil {
+		return nil, err
 	}
 
 	// Chain-of-trust at event timestamp. Skipped when the caller has
@@ -476,9 +505,15 @@ func BuildActivityAttestation(s *signer.Signer, in ActivityAttestationInput) (*p
 		return nil, nil, errors.New("signer cert rotated mid-build; retry")
 	}
 
+	alg, err := chainSignatureAlgorithm(certChainDER)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	return &protos.ActivityCompletionAttestation{
 		Payload:   payloadBytes,
 		Signature: sig,
+		Algorithm: alg,
 	}, certChainDER, nil
 }
 
@@ -547,8 +582,8 @@ func VerifyActivityAttestation(opts VerifyActivityOptions) (*protos.ActivityComp
 	// (potentially expensive) chain-of-trust check so that an invalid
 	// signature short-circuits without paying trust validation cost. This
 	// matches the order used by VerifyChain in verify.go.
-	if err := opts.Signer.VerifySignature(PayloadSignatureInput(opts.Attestation.GetPayload()), opts.Attestation.GetSignature(), opts.SignerCertDER); err != nil {
-		return nil, fmt.Errorf("attestation signature verification failed: %w", err)
+	if err := VerifyAttestationSignature(opts.Signer, opts.Attestation, opts.SignerCertDER); err != nil {
+		return nil, err
 	}
 
 	if !opts.ChainOfTrustVerifiedExternally {

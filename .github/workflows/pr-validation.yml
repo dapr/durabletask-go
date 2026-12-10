@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: [ '1.23.x' ]
+        go-version: [ '1.27.x' ]
 
     # Boot up a local, clean postgres instance for the postgres tests
     services:

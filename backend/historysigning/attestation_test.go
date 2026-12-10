@@ -16,6 +16,7 @@ package historysigning
 import (
 	"bytes"
 	"crypto"
+	"crypto/mldsa"
 	"testing"
 	"time"
 
@@ -215,9 +216,9 @@ func TestCertDigestDistinctForDistinctCerts(t *testing.T) {
 
 // signingAlgorithm wraps a cert-and-key generator so round-trip tests can
 // run under each supported signing algorithm (Ed25519, ECDSA P-256, RSA
-// 2048). Signatures produced by different algorithms have different
-// formats and verify through different code paths in the kit signer —
-// exercising all three catches algorithm-specific regressions.
+// 2048, ML-DSA-65, ML-DSA-87). Signatures produced by different algorithms
+// have different formats and verify through different code paths in the kit
+// signer, so exercising all of them catches algorithm-specific regressions.
 type signingAlgorithm struct {
 	name string
 	gen  func(t *testing.T) ([]byte, crypto.Signer)
@@ -245,6 +246,18 @@ func signingAlgorithms(t *testing.T) []signingAlgorithm {
 			gen: func(t *testing.T) ([]byte, crypto.Signer) {
 				cert, priv := generateRSACert(t)
 				return cert, priv
+			},
+		},
+		{
+			name: "ML-DSA-65",
+			gen: func(t *testing.T) ([]byte, crypto.Signer) {
+				return generateMLDSACert(t, mldsa.MLDSA65(), "/ns/default/app-d")
+			},
+		},
+		{
+			name: "ML-DSA-87",
+			gen: func(t *testing.T) ([]byte, crypto.Signer) {
+				return generateMLDSACert(t, mldsa.MLDSA87(), "/ns/default/app-d")
 			},
 		},
 	}
