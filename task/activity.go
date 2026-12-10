@@ -29,6 +29,19 @@ type callActivityOptions struct {
 	targetAppID        *string
 	targetAppNamespace *string
 	propagationScope   *protos.HistoryPropagationScope
+	priority           *protos.Priority
+}
+
+// WithActivityPriority sets the activity's level, else it inherits the workflow's.
+func WithActivityPriority(level protos.PriorityLevel) CallActivityOptionFunc {
+	return func(opts *callActivityOptions) error {
+		p := api.NewPriority(level)
+		if err := api.ValidatePriority(p); err != nil {
+			return err
+		}
+		opts.priority = p
+		return nil
+	}
 }
 
 type RetryPolicy struct {

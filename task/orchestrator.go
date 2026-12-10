@@ -83,6 +83,19 @@ type callChildWorkflowOptions struct {
 	retryPolicy        *RetryPolicy
 	propagationScope   *protos.HistoryPropagationScope
 	inheritedTags      []string
+	priority           *protos.Priority
+}
+
+// WithChildWorkflowPriority sets the child's level, else it inherits the parent's.
+func WithChildWorkflowPriority(level protos.PriorityLevel) ChildWorkflowOptionFunc {
+	return func(opts *callChildWorkflowOptions) error {
+		p := api.NewPriority(level)
+		if err := api.ValidatePriority(p); err != nil {
+			return err
+		}
+		opts.priority = p
+		return nil
+	}
 }
 
 // ChildWorkflowOption is the interface for options passed to CallChildWorkflow.
@@ -439,6 +452,7 @@ func (ctx *WorkflowContext) internalScheduleActivity(activityName, taskExecution
 			st.HistoryPropagationScope = options.propagationScope
 		}
 	}
+	scheduleTaskAction.GetScheduleTask().Priority = options.priority
 
 	ctx.pendingActions[scheduleTaskAction.Id] = scheduleTaskAction
 
@@ -505,6 +519,7 @@ func (ctx *WorkflowContext) internalCallChildWorkflow(workflowName string, optio
 		Input:         options.rawInput,
 		InstanceId:    options.instanceID,
 		InheritedTags: options.inheritedTags,
+		Priority:      options.priority,
 	}
 	if retryParentInstanceID != nil {
 		createChildWorkflow.RetryParentInstanceInfo = &protos.RetryParentInstanceInfo{

@@ -273,6 +273,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						Input:                   scheduleTask.Input,
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: scheduleTask.HistoryPropagationScope,
+						Priority:                clonePriority(scheduleTask.Priority),
 					},
 				},
 				Router: action.Router,
@@ -320,6 +321,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						HistoryPropagationScope: createSO.HistoryPropagationScope,
 						RetryParentInstanceInfo: createSO.GetRetryParentInstanceInfo(),
 						Tags:                    tags,
+						Priority:                clonePriority(createSO.Priority),
 					},
 				},
 				Router: action.Router,
@@ -340,7 +342,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: wrapperspb.String(uuid.New().String()),
 						},
 						ParentTraceContext: currentTraceContext,
-						Priority:           clonePriority(s.StartEvent.Priority),
+						Priority:           mergePriority(createSO.Priority, s.StartEvent.Priority),
 						Tags:               maps.Clone(tags),
 					},
 				},
@@ -559,4 +561,12 @@ func inheritedTags(parent map[string]string, names []string) map[string]string {
 		tags[name] = value
 	}
 	return tags
+}
+
+// mergePriority is the call's priority for a child, else the parent's.
+func mergePriority(call, parent *protos.Priority) *protos.Priority {
+	if call.GetPriorityLevel() == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+		return clonePriority(parent)
+	}
+	return clonePriority(call)
 }

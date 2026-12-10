@@ -39,9 +39,8 @@ func startedWithPriority(iid string, priority *protos.Priority) *protos.HistoryE
 
 func Test_RuntimeState_ContinueAsNew_KeepsPriority(t *testing.T) {
 	for name, priority := range map[string]*protos.Priority{
-		"unset":      nil,
-		"level only": {PriorityLevel: priorityCritical.Enum()},
-		"both":       {PriorityLevel: priorityLow.Enum(), FairnessWeight: new(uint32(300))},
+		"unset":    nil,
+		"critical": {PriorityLevel: priorityCritical.Enum()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := runtimestate.NewWorkflowRuntimeState("abc", nil, []*protos.HistoryEvent{startedWithPriority("abc", priority)})
@@ -62,7 +61,6 @@ func Test_RuntimeState_ContinueAsNew_KeepsPriority(t *testing.T) {
 			started := state.NewEvents[1].GetExecutionStarted()
 			require.NotNil(t, started)
 			assert.Equal(t, priority.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
-			assert.Equal(t, priority.GetFairnessWeight(), started.GetPriority().GetFairnessWeight())
 			assert.Equal(t, priority == nil, started.GetPriority() == nil)
 		})
 	}
@@ -71,7 +69,7 @@ func Test_RuntimeState_ContinueAsNew_KeepsPriority(t *testing.T) {
 func Test_RuntimeState_ChildWorkflow_StartsWithParentPriority(t *testing.T) {
 	for name, priority := range map[string]*protos.Priority{
 		"unset": nil,
-		"both":  {PriorityLevel: priorityHigh.Enum(), FairnessWeight: new(uint32(7))},
+		"high":  {PriorityLevel: priorityHigh.Enum()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", priority)})
@@ -89,14 +87,13 @@ func Test_RuntimeState_ChildWorkflow_StartsWithParentPriority(t *testing.T) {
 			require.NotNil(t, started)
 			assert.Equal(t, "Child", started.GetName())
 			assert.Equal(t, priority.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
-			assert.Equal(t, priority.GetFairnessWeight(), started.GetPriority().GetFairnessWeight())
 			assert.Equal(t, priority == nil, started.GetPriority() == nil)
 		})
 	}
 }
 
 func Test_RuntimeState_ChildPriorityIsACopy(t *testing.T) {
-	parent := &protos.Priority{PriorityLevel: priorityHigh.Enum(), FairnessWeight: new(uint32(7))}
+	parent := &protos.Priority{PriorityLevel: priorityHigh.Enum()}
 	state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", parent)})
 	actions := []*protos.WorkflowAction{
 		{Id: 1, WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "a"}}},
@@ -111,4 +108,84 @@ func Test_RuntimeState_ChildPriorityIsACopy(t *testing.T) {
 	a.PriorityLevel = priorityLow.Enum()
 	assert.Equal(t, priorityHigh, parent.GetPriorityLevel(), "changing a child leaves the parent alone")
 	assert.Equal(t, priorityHigh, b.GetPriorityLevel(), "and its sibling")
+}
+
+func Test_RuntimeState_ActivityCarriesTheCallPriority(t *testing.T) {
+	for name, priority := range map[string]*protos.Priority{
+		"unset":    nil,
+		"critical": {PriorityLevel: priorityCritical.Enum()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := &protos.Priority{PriorityLevel: priorityHigh.Enum()}
+			state := runtimestate.NewWorkflowRuntimeState("abc", nil, []*protos.HistoryEvent{startedWithPriority("abc", parent)})
+			actions := []*protos.WorkflowAction{{
+				Id: 1,
+				WorkflowActionType: &protos.WorkflowAction_ScheduleTask{
+					ScheduleTask: &protos.ScheduleTaskAction{Name: "Act", TaskExecutionId: "x", Priority: priority},
+				},
+			}}
+
+			_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, state.PendingTasks, 1)
+			scheduled := state.PendingTasks[0].GetTaskScheduled()
+			require.NotNil(t, scheduled)
+			assert.Equal(t, priority == nil, scheduled.GetPriority() == nil)
+			assert.Equal(t, priority.GetPriorityLevel(), scheduled.GetPriority().GetPriorityLevel())
+			if priority != nil {
+				priority.PriorityLevel = priorityHigh.Enum()
+				assert.NotEqual(t, priorityHigh, scheduled.GetPriority().GetPriorityLevel(), "the event holds a copy")
+			}
+		})
+	}
+}
+
+func Test_RuntimeState_ChildWorkflow_CallPriorityOverParent(t *testing.T) {
+	parent := &protos.Priority{PriorityLevel: priorityHigh.Enum()}
+	for name, tc := range map[string]struct {
+		call  *protos.Priority
+		level protos.PriorityLevel
+	}{
+		"unset keeps the parent's":      {call: nil, level: priorityHigh},
+		"a level replaces the parent's": {call: &protos.Priority{PriorityLevel: priorityLow.Enum()}, level: priorityLow},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", parent)})
+			actions := []*protos.WorkflowAction{{
+				Id: 1,
+				WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{
+					CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "child", Priority: tc.call},
+				},
+			}}
+
+			_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, state.PendingMessages, 1)
+			started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
+			require.NotNil(t, started.GetPriority())
+			assert.Equal(t, tc.level, started.GetPriority().GetPriorityLevel())
+			require.Len(t, state.NewEvents, 1)
+			created := state.NewEvents[0].GetChildWorkflowInstanceCreated()
+			require.NotNil(t, created)
+			assert.Equal(t, tc.call == nil, created.GetPriority() == nil)
+			assert.Equal(t, tc.call.GetPriorityLevel(), created.GetPriority().GetPriorityLevel())
+			assert.Equal(t, priorityHigh, parent.GetPriorityLevel(), "the parent's is untouched")
+		})
+	}
+}
+
+func Test_RuntimeState_ChildWorkflow_CallPriorityWithoutAParentOne(t *testing.T) {
+	state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", nil)})
+	actions := []*protos.WorkflowAction{{
+		Id: 1,
+		WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{
+			CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "child", Priority: &protos.Priority{PriorityLevel: priorityLow.Enum()}},
+		},
+	}}
+
+	_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, state.PendingMessages, 1)
+	started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
+	assert.Equal(t, priorityLow, started.GetPriority().GetPriorityLevel())
 }
