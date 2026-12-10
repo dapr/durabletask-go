@@ -34,26 +34,34 @@ func TestWithPriority(t *testing.T) {
 }
 
 func TestResolvePriority(t *testing.T) {
-	parent := &protos.Priority{PriorityLevel: critical.Enum()}
-	low := protos.PriorityLevel_PRIORITY_LEVEL_LOW
+	low := &protos.Priority{PriorityLevel: protos.PriorityLevel_PRIORITY_LEVEL_LOW.Enum()}
+	high := &protos.Priority{PriorityLevel: critical.Enum()}
+	unknown := &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}
 	for name, tc := range map[string]struct {
-		call *protos.Priority
-		want protos.PriorityLevel
+		call, parent *protos.Priority
+		want         *protos.Priority
 	}{
-		"unset":         {call: nil, want: critical},
-		"empty":         {call: &protos.Priority{}, want: critical},
-		"unknown level": {call: &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}, want: critical},
-		"a level":       {call: &protos.Priority{PriorityLevel: low.Enum()}, want: low},
+		"unset call":                   {call: nil, parent: high, want: high},
+		"empty call":                   {call: &protos.Priority{}, parent: high, want: high},
+		"unknown call":                 {call: unknown, parent: high, want: high},
+		"a call level":                 {call: low, parent: high, want: low},
+		"unset call, unknown parent":   {call: nil, parent: unknown, want: nil},
+		"a call level, unknown parent": {call: low, parent: unknown, want: low},
+		"unknown call and parent":      {call: unknown, parent: unknown, want: nil},
+		"unset call and parent":        {call: nil, parent: nil, want: nil},
+		"unknown call, no parent":      {call: unknown, parent: nil, want: nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := ResolvePriority(tc.call, parent)
-			assert.Equal(t, tc.want, got.GetPriorityLevel())
-			assert.NotSame(t, parent, got, "a copy")
+			got := ResolvePriority(tc.call, tc.parent)
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			assert.Equal(t, tc.want.GetPriorityLevel(), got.GetPriorityLevel())
+			assert.NotSame(t, tc.parent, got, "a copy")
 			assert.NotSame(t, tc.call, got, "a copy")
 		})
 	}
-	assert.Nil(t, ResolvePriority(nil, nil))
-	assert.Nil(t, ResolvePriority(&protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}, nil))
 }
 
 func TestValidatePriority(t *testing.T) {

@@ -202,8 +202,12 @@ func Test_RuntimeState_UnknownCallLevelCountsAsUnset(t *testing.T) {
 	_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, state.NewEvents, 2)
-	assert.Nil(t, state.NewEvents[0].GetTaskScheduled().GetPriority())
-	assert.Nil(t, state.NewEvents[1].GetChildWorkflowInstanceCreated().GetPriority())
+	scheduled := state.NewEvents[0].GetTaskScheduled()
+	require.NotNil(t, scheduled)
+	assert.Nil(t, scheduled.GetPriority())
+	created := state.NewEvents[1].GetChildWorkflowInstanceCreated()
+	require.NotNil(t, created)
+	assert.Nil(t, created.GetPriority())
 	require.Len(t, state.PendingMessages, 1)
 	assert.Equal(t, priorityHigh, state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted().GetPriority().GetPriorityLevel(), "the child takes the parent's")
 }
@@ -238,6 +242,49 @@ func Test_RuntimeState_DetachedWorkflow_CallPriority(t *testing.T) {
 			started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
 			assert.Equal(t, tc.want == nil, started.GetPriority() == nil)
 			assert.Equal(t, tc.want.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
+			if tc.want != nil {
+				assert.NotSame(t, created.GetPriority(), started.GetPriority(), "the start event holds a copy")
+			}
 		})
 	}
+}
+
+func Test_RuntimeState_UnknownStartLevelCountsAsUnset(t *testing.T) {
+	unknown := &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}
+
+	t.Run("a child called without a level", func(t *testing.T) {
+		state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", unknown)})
+		actions := []*protos.WorkflowAction{{
+			Id: 1,
+			WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{
+				CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "child"},
+			},
+		}}
+		_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, state.PendingMessages, 1)
+		started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
+		require.NotNil(t, started)
+		assert.Nil(t, started.GetPriority())
+	})
+
+	t.Run("continue as new", func(t *testing.T) {
+		state := runtimestate.NewWorkflowRuntimeState("abc", nil, []*protos.HistoryEvent{startedWithPriority("abc", unknown)})
+		actions := []*protos.WorkflowAction{{
+			Id: 1,
+			WorkflowActionType: &protos.WorkflowAction_CompleteWorkflow{
+				CompleteWorkflow: &protos.CompleteWorkflowAction{
+					WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW,
+					Result:         wrapperspb.String("next"),
+				},
+			},
+		}}
+		result, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+		require.NoError(t, err)
+		require.True(t, result.ContinuedAsNew)
+		require.Len(t, state.NewEvents, 2)
+		started := state.NewEvents[1].GetExecutionStarted()
+		require.NotNil(t, started)
+		assert.Nil(t, started.GetPriority())
+	})
 }

@@ -140,7 +140,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 									ExecutionId: wrapperspb.String(uuid.New().String()),
 								},
 								ParentTraceContext: newParentTraceContext,
-								Priority:           proto.CloneOf(s.StartEvent.Priority),
+								Priority:           api.ResolvePriority(s.StartEvent.Priority, nil),
 								// Tags describe the instance, not one
 								// execution of it, so the next execution
 								// keeps them.

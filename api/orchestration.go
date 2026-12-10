@@ -119,13 +119,15 @@ func NewPriority(level protos.PriorityLevel) (*protos.Priority, error) {
 	return p, nil
 }
 
-// ResolvePriority is the call's priority, else the parent's. A call level the
-// enum does not have counts as unset.
+// ResolvePriority is the call's priority, else the parent's. A level the enum
+// does not have counts as unset, on either.
 func ResolvePriority(call, parent *protos.Priority) *protos.Priority {
-	if call.GetPriorityLevel() == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED || ValidatePriority(call) != nil {
-		return proto.CloneOf(parent)
+	for _, p := range []*protos.Priority{call, parent} {
+		if p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && ValidatePriority(p) == nil {
+			return proto.CloneOf(p)
+		}
 	}
-	return proto.CloneOf(call)
+	return nil
 }
 
 // ValidatePriority rejects a level the enum does not have.
