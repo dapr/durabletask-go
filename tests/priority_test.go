@@ -189,3 +189,55 @@ func Test_RuntimeState_ChildWorkflow_CallPriorityWithoutAParentOne(t *testing.T)
 	started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
 	assert.Equal(t, priorityLow, started.GetPriority().GetPriorityLevel())
 }
+
+func Test_RuntimeState_UnknownCallLevelCountsAsUnset(t *testing.T) {
+	parent := &protos.Priority{PriorityLevel: priorityHigh.Enum()}
+	unknown := &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}
+	state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", parent)})
+	actions := []*protos.WorkflowAction{
+		{Id: 1, WorkflowActionType: &protos.WorkflowAction_ScheduleTask{ScheduleTask: &protos.ScheduleTaskAction{Name: "Act", TaskExecutionId: "x", Priority: unknown}}},
+		{Id: 2, WorkflowActionType: &protos.WorkflowAction_CreateChildWorkflow{CreateChildWorkflow: &protos.CreateChildWorkflowAction{Name: "Child", InstanceId: "child", Priority: unknown}}},
+	}
+
+	_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, state.NewEvents, 2)
+	assert.Nil(t, state.NewEvents[0].GetTaskScheduled().GetPriority())
+	assert.Nil(t, state.NewEvents[1].GetChildWorkflowInstanceCreated().GetPriority())
+	require.Len(t, state.PendingMessages, 1)
+	assert.Equal(t, priorityHigh, state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted().GetPriority().GetPriorityLevel(), "the child takes the parent's")
+}
+
+func Test_RuntimeState_DetachedWorkflow_CallPriority(t *testing.T) {
+	for name, tc := range map[string]struct {
+		call *protos.Priority
+		want *protos.Priority
+	}{
+		"unset inherits nothing": {call: nil, want: nil},
+		"a level":                {call: &protos.Priority{PriorityLevel: priorityLow.Enum()}, want: &protos.Priority{PriorityLevel: priorityLow.Enum()}},
+		"an unknown level":       {call: &protos.Priority{PriorityLevel: protos.PriorityLevel(42).Enum()}, want: nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := &protos.Priority{PriorityLevel: priorityHigh.Enum()}
+			state := runtimestate.NewWorkflowRuntimeState("parent", nil, []*protos.HistoryEvent{startedWithPriority("parent", parent)})
+			actions := []*protos.WorkflowAction{{
+				Id: 1,
+				WorkflowActionType: &protos.WorkflowAction_CreateDetachedWorkflow{
+					CreateDetachedWorkflow: &protos.CreateDetachedWorkflowAction{Name: "Detached", InstanceId: "detached", Priority: tc.call},
+				},
+			}}
+
+			_, err := runtimestate.NewApplier("example", "").Actions(state, nil, actions, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, state.NewEvents, 1)
+			created := state.NewEvents[0].GetDetachedWorkflowInstanceCreated()
+			require.NotNil(t, created)
+			assert.Equal(t, tc.want == nil, created.GetPriority() == nil)
+			assert.Equal(t, tc.want.GetPriorityLevel(), created.GetPriority().GetPriorityLevel())
+			require.Len(t, state.PendingMessages, 1)
+			started := state.PendingMessages[0].GetHistoryEvent().GetExecutionStarted()
+			assert.Equal(t, tc.want == nil, started.GetPriority() == nil)
+			assert.Equal(t, tc.want.GetPriorityLevel(), started.GetPriority().GetPriorityLevel())
+		})
+	}
+}

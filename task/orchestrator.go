@@ -89,8 +89,8 @@ type callChildWorkflowOptions struct {
 // WithChildWorkflowPriority sets the child's level, else it inherits the parent's.
 func WithChildWorkflowPriority(level protos.PriorityLevel) ChildWorkflowOptionFunc {
 	return func(opts *callChildWorkflowOptions) error {
-		p := api.NewPriority(level)
-		if err := api.ValidatePriority(p); err != nil {
+		p, err := api.NewPriority(level)
+		if err != nil {
 			return err
 		}
 		opts.priority = p

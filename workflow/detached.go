@@ -68,3 +68,9 @@ func WithDetachedWorkflowAppID(appID string) DetachedWorkflowOptions {
 func WithDetachedWorkflowAppNamespace(namespace string) DetachedWorkflowOptions {
 	return DetachedWorkflowOptions(task.WithDetachedWorkflowAppNamespace(namespace))
 }
+
+// WithDetachedWorkflowPriority sets the detached workflow's level. Unset, it
+// inherits nothing from the caller.
+func WithDetachedWorkflowPriority(level PriorityLevel) DetachedWorkflowOptions {
+	return DetachedWorkflowOptions(task.WithDetachedWorkflowPriority(level))
+}

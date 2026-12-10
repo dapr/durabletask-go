@@ -35,8 +35,8 @@ type callActivityOptions struct {
 // WithActivityPriority sets the activity's level, else it inherits the workflow's.
 func WithActivityPriority(level protos.PriorityLevel) CallActivityOptionFunc {
 	return func(opts *callActivityOptions) error {
-		p := api.NewPriority(level)
-		if err := api.ValidatePriority(p); err != nil {
+		p, err := api.NewPriority(level)
+		if err != nil {
 			return err
 		}
 		opts.priority = p

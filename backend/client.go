@@ -81,7 +81,7 @@ func (c *backendClient) ScheduleNewWorkflow(ctx context.Context, workflow interf
 				},
 				ParentTraceContext:      tc,
 				ScheduledStartTimestamp: req.ScheduledStartTimestamp,
-				Priority:                clonePriority(req.GetPriority()),
+				Priority:                proto.CloneOf(req.GetPriority()),
 				Tags:                    maps.Clone(req.GetTags()),
 				Ordering:                req.GetOrdering(),
 			},
@@ -322,11 +322,4 @@ func (c *backendClient) RerunWorkflowFromEvent(ctx context.Context, id api.Insta
 	id, err := c.be.RerunWorkflowFromEvent(ctx, req)
 	_, err = isStaged(err)
 	return id, err
-}
-
-func clonePriority(p *protos.Priority) *protos.Priority {
-	if p == nil {
-		return nil
-	}
-	return proto.Clone(p).(*protos.Priority)
 }
