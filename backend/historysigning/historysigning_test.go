@@ -18,6 +18,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -168,6 +169,26 @@ func generateRSACert(t *testing.T) ([]byte, *rsa.PrivateKey) {
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
+	require.NoError(t, err)
+
+	return certDER, priv
+}
+
+func generateMLDSACert(t *testing.T, params mldsa.Parameters, spiffePath string) ([]byte, *mldsa.PrivateKey) {
+	t.Helper()
+	priv, err := mldsa.GenerateKey(params)
+	require.NoError(t, err)
+
+	nb, na := testCertValidity()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test"},
+		NotBefore:    nb,
+		NotAfter:     na,
+		URIs:         []*url.URL{{Scheme: "spiffe", Host: "example.org", Path: spiffePath}},
+	}
+
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, priv.Public(), priv)
 	require.NoError(t, err)
 
 	return certDER, priv

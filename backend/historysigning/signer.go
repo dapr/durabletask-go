@@ -94,6 +94,11 @@ func Sign(s *signer.Signer, opts SignOptions) (*SignResult, error) {
 		return nil, fmt.Errorf("failed to sign: %w", err)
 	}
 
+	alg, err := chainSignatureAlgorithm(certChainDER)
+	if err != nil {
+		return nil, err
+	}
+
 	// Resolve certificate index
 	certIdx, newCert := resolveCertificateIndex(certChainDER, opts.ExistingCerts)
 
@@ -104,6 +109,7 @@ func Sign(s *signer.Signer, opts SignOptions) (*SignResult, error) {
 		EventsDigest:            eventsDigest,
 		CertificateIndex:        certIdx,
 		Signature:               sigBytes,
+		Algorithm:               alg,
 	}
 
 	rawSig, err := proto.MarshalOptions{Deterministic: true}.Marshal(sig)
