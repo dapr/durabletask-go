@@ -78,9 +78,16 @@ func addEventWithDedup(s *protos.WorkflowRuntimeState, e *protos.HistoryEvent, i
 			Reason:      stalledEvent.Reason,
 			Description: stalledEvent.Description,
 		}
+	} else if tf := e.GetTimerFired(); tf != nil {
+		// A turn that runs again can create a timer afresh under the ID of
+		// one its lost run armed, and the earlier timer's firing must not
+		// hide the new timer's; see dedup.TimerFiringIsDuplicate.
+		if dedup.TimerFiringIsDuplicate(s.OldEvents, s.NewEvents, tf) {
+			return ErrDuplicateEvent
+		}
 	} else if kind, id, ok := dedup.Of(e); ok {
-		// Once a scheduled task or timer has resolved, any further
-		// resolution event for the same id is a duplicate.
+		// Once a scheduled task has resolved, any further resolution event
+		// for the same id is a duplicate.
 		if seen != nil {
 			if seen.Add(kind, id) {
 				return ErrDuplicateEvent

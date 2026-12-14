@@ -18,6 +18,7 @@ import (
 	"github.com/dapr/durabletask-go/api/helpers"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend"
+	"github.com/dapr/durabletask-go/backend/runtimestate/dedup"
 	"github.com/dapr/kit/ptr"
 )
 
@@ -54,6 +55,10 @@ type WorkflowContext struct {
 	continuedAsNew      bool
 	continuedAsNewInput any
 	customStatus        string
+
+	// timerFireAt is the fire time of each timer the workflow created, by
+	// timer ID, taken from its TimerCreated event once replayed.
+	timerFireAt map[int32]*timestamppb.Timestamp
 
 	bufferedExternalEvents     map[string]*list.List
 	pendingExternalEventTasks  map[string]*list.List
@@ -230,6 +235,7 @@ func (ctx *WorkflowContext) start() (actions []*protos.WorkflowAction) {
 	ctx.defaultDetachedWorkflowCounter = 0
 	ctx.pendingActions = make(map[int32]*protos.WorkflowAction)
 	ctx.pendingTasks = make(map[int32]*completableTask)
+	ctx.timerFireAt = make(map[int32]*timestamppb.Timestamp)
 
 	defer func() {
 		result := recover()
@@ -687,6 +693,7 @@ func (ctx *WorkflowContext) createTimerInternal(name *string, delay time.Duratio
 		},
 	}
 	ctx.pendingActions[timerAction.Id] = timerAction
+	ctx.noteTimerFireAt(timerAction.Id, createTimer.FireAt)
 
 	task := newTask(ctx)
 	ctx.pendingTasks[timerAction.Id] = task
@@ -709,6 +716,7 @@ func (ctx *WorkflowContext) createExternalEventTimerInternal(eventName string, f
 		},
 	}
 	ctx.pendingActions[timerAction.Id] = timerAction
+	ctx.noteTimerFireAt(timerAction.Id, timerAction.GetCreateTimer().GetFireAt())
 
 	task := newTask(ctx)
 	ctx.pendingTasks[timerAction.Id] = task
@@ -1063,7 +1071,16 @@ func (ctx *WorkflowContext) onTimerCreated(e *protos.HistoryEvent) error {
 		)
 	}
 	delete(ctx.pendingActions, e.EventId)
+	ctx.noteTimerFireAt(e.EventId, tc.GetFireAt())
 	return nil
+}
+
+// noteTimerFireAt records the fire time of timer id.
+func (ctx *WorkflowContext) noteTimerFireAt(id int32, fireAt *timestamppb.Timestamp) {
+	if ctx.timerFireAt == nil {
+		ctx.timerFireAt = make(map[int32]*timestamppb.Timestamp)
+	}
+	ctx.timerFireAt[id] = fireAt
 }
 
 func (ctx *WorkflowContext) onTimerFired(tf *protos.TimerFiredEvent) error {
@@ -1071,6 +1088,14 @@ func (ctx *WorkflowContext) onTimerFired(tf *protos.TimerFiredEvent) error {
 	task, ok := ctx.pendingTasks[timerID]
 	if !ok {
 		ctx.logger.Warnf("%v: ignoring TimerFired for id %d: no pending timer with that id", ctx.ID, timerID)
+		return nil
+	}
+	// A firing due before the timer's fire time was armed by a run of the
+	// workflow that was not saved, for a timer that this run created again
+	// with a later fire time. It does not complete the timer: the timer's
+	// own firing does.
+	if fireAt, ok := ctx.timerFireAt[timerID]; ok && dedup.FiresEarly(tf, fireAt) {
+		ctx.logger.Warnf("%v: ignoring TimerFired for id %d: it is due at %s, before the timer's fire time %s", ctx.ID, timerID, tf.GetFireAt().AsTime(), fireAt.AsTime())
 		return nil
 	}
 	delete(ctx.pendingTasks, timerID)
@@ -1302,6 +1327,20 @@ func (ctx *WorkflowContext) dropOptionalExternalEventTimerAt(atID int32) bool {
 		t := ctx.pendingTasks[id]
 		delete(ctx.pendingTasks, id)
 		ctx.pendingTasks[id-1] = t
+	}
+
+	delete(ctx.timerFireAt, atID)
+	timerIDs := make([]int32, 0, len(ctx.timerFireAt))
+	for id := range ctx.timerFireAt {
+		if id > atID {
+			timerIDs = append(timerIDs, id)
+		}
+	}
+	sort.Slice(timerIDs, func(i, j int) bool { return timerIDs[i] < timerIDs[j] })
+	for _, id := range timerIDs {
+		f := ctx.timerFireAt[id]
+		delete(ctx.timerFireAt, id)
+		ctx.timerFireAt[id-1] = f
 	}
 
 	ctx.sequenceNumber--

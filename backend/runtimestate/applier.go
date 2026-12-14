@@ -248,7 +248,8 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 				},
 				Router: action.Router,
 			})
-			if resolved.Has(dedup.KindTimer, action.Id) {
+			if dedup.TimerFiredBy(s.OldEvents, action.Id, timerAction.FireAt) ||
+				dedup.TimerFiredBy(s.NewEvents, action.Id, timerAction.FireAt) {
 				continue
 			}
 			// TODO cant pass trace context
