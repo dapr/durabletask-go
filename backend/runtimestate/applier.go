@@ -137,7 +137,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 								Input:          completedAction.Result,
 								WorkflowInstance: &protos.WorkflowInstance{
 									InstanceId:  s.InstanceId,
-									ExecutionId: wrapperspb.String(uuid.New().String()),
+									ExecutionId: wrapperspb.String(nextExecutionID(s)),
 								},
 								ParentTraceContext: newParentTraceContext,
 								Priority:           api.ResolvePriority(s.StartEvent.Priority, nil),
@@ -558,4 +558,17 @@ func inheritedTags(parent map[string]string, names []string) map[string]string {
 		tags[name] = value
 	}
 	return tags
+}
+
+// nextExecutionID returns the execution ID of the generation that s continues
+// as new into. It is derived from s's instance ID and execution ID, so a
+// ContinueAsNew turn that runs again starts the same execution, whose tasks
+// keep the TaskExecutionIds its lost run dispatched. Without an execution ID
+// it is random.
+func nextExecutionID(s *protos.WorkflowRuntimeState) string {
+	id := s.GetStartEvent().GetWorkflowInstance().GetExecutionId().GetValue()
+	if id == "" {
+		return uuid.New().String()
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, fmt.Appendf(nil, "%d:%s/%s/continued-as-new", len(s.GetInstanceId()), s.GetInstanceId(), id)).String()
 }

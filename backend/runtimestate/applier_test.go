@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend/runtimestate/dedup"
@@ -120,4 +121,34 @@ func TestActions_ResolvedScheduleIsRecordedNotDispatched(t *testing.T) {
 			assert.True(t, dedup.IsPresent(s.GetNewEvents(), tt.kind, 1), "the early resolution must be retained")
 		})
 	}
+}
+
+// A ContinueAsNew turn that runs again starts the generation its lost run
+// started: the next execution ID is derived from the current one, so the
+// new generation's tasks keep the TaskExecutionIds the lost run dispatched.
+func TestActions_ContinueAsNewExecutionIDIsStable(t *testing.T) {
+	next := func(instanceID, executionID string) string {
+		s := NewWorkflowRuntimeState(instanceID, nil, nil)
+		require.NoError(t, AddEvent(s, &protos.HistoryEvent{EventId: -1, Timestamp: timestamppb.Now(), EventType: &protos.HistoryEvent_ExecutionStarted{
+			ExecutionStarted: &protos.ExecutionStartedEvent{Name: "w", WorkflowInstance: &protos.WorkflowInstance{
+				InstanceId: instanceID, ExecutionId: wrapperspb.String(executionID),
+			}},
+		}}))
+		res, err := NewApplier("app", "ns").Actions(s, nil, []*protos.WorkflowAction{{
+			Id: 0,
+			WorkflowActionType: &protos.WorkflowAction_CompleteWorkflow{CompleteWorkflow: &protos.CompleteWorkflowAction{
+				WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_CONTINUED_AS_NEW,
+			}},
+		}}, nil, nil)
+		require.NoError(t, err)
+		require.True(t, res.ContinuedAsNew)
+		return s.GetStartEvent().GetWorkflowInstance().GetExecutionId().GetValue()
+	}
+
+	first := next("id", "exec-1")
+	assert.NotEqual(t, "exec-1", first, "the new generation kept the execution ID")
+	assert.Equal(t, first, next("id", "exec-1"), "a ContinueAsNew run again started another execution")
+	assert.NotEqual(t, first, next("id", "exec-2"), "two executions continued into the same execution ID")
+	assert.NotEqual(t, first, next("rerun", "exec-1"), "a rerun continued into its source's execution ID")
+	assert.NotEqual(t, next("id", ""), next("id", ""), "without an execution ID the next one is not random")
 }

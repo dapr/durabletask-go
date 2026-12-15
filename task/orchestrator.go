@@ -55,6 +55,10 @@ type WorkflowContext struct {
 	continuedAsNewInput any
 	customStatus        string
 
+	// executionID is the execution ID of the ExecutionStarted event, which
+	// nextTaskExecutionID derives TaskExecutionIds from.
+	executionID string
+
 	bufferedExternalEvents     map[string]*list.List
 	pendingExternalEventTasks  map[string]*list.List
 	saveBufferedExternalEvents bool
@@ -432,8 +436,29 @@ func (ctx *WorkflowContext) CallActivity(activity interface{}, opts ...CallActiv
 		})
 	}
 
-	return ctx.internalScheduleActivity(activityName, uuid.NewString(), options)
+	return ctx.internalScheduleActivity(activityName, ctx.nextTaskExecutionID(activityName), options)
 }
+
+// nextTaskExecutionID returns the TaskExecutionId for the task the workflow
+// schedules next, which runs name. It is derived from the instance ID, the
+// execution ID, the task's sequence number and name, so when a turn that was
+// not saved runs again, the task it schedules carries the ID its lost run
+// dispatched, and the backend recognises the dispatch as a repeat. The IDs are
+// only as unique as the execution ID: the backend must give every execution
+// its own, including a recreated instance, a ContinueAsNew generation and
+// each rerun, even one into an instance ID an earlier rerun used. Then no
+// other execution's tasks share an ID with this execution's. Without an
+// execution ID it is random.
+func (ctx *WorkflowContext) nextTaskExecutionID(name string) string {
+	if ctx.executionID == "" {
+		return uuid.NewString()
+	}
+	seed := fmt.Appendf(nil, "%d:%s/%d:%s/%d/%s", len(ctx.ID), ctx.ID, len(ctx.executionID), ctx.executionID, ctx.sequenceNumber, name)
+	return uuid.NewSHA1(taskExecutionIDSpace, seed).String()
+}
+
+// taskExecutionIDSpace is the UUID namespace of derived TaskExecutionIds.
+var taskExecutionIDSpace = uuid.NewSHA1(uuid.NameSpaceOID, []byte("dapr.durabletask.task-execution-id"))
 
 func (ctx *WorkflowContext) internalScheduleActivity(activityName, taskExecutionId string, options *callActivityOptions) *completableTask {
 	scheduleTaskAction := &protos.WorkflowAction{
@@ -561,7 +586,7 @@ func (ctx *WorkflowContext) internalCallChildWorkflow(workflowName string, optio
 // recorded in either state do not replay.
 func (ctx *WorkflowContext) internalScheduleTaskWithRetries(name string, initialAttempt time.Time, schedule func(taskExecutionId string, isRetry bool) *completableTask, policy RetryPolicy, setTimerOrigin func(*protos.CreateTimerAction, string)) Task {
 	outer := newTask(ctx)
-	taskExecutionId := uuid.NewString()
+	taskExecutionId := ctx.nextTaskExecutionID(name)
 	current := schedule(taskExecutionId, false)
 	retryCount := 0
 	var timer *completableTask
@@ -917,6 +942,7 @@ func (ctx *WorkflowContext) onExecutionStarted(es *protos.ExecutionStartedEvent)
 		return err
 	}
 	ctx.Name = es.Name
+	ctx.executionID = es.GetWorkflowInstance().GetExecutionId().GetValue()
 	if es.Input != nil {
 		ctx.rawInput = []byte(es.Input.Value)
 	}
