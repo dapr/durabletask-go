@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -220,7 +222,7 @@ func (g *grpcExecutor) canExecuteAsync() bool {
 // exactly once, with the same result ExecuteWorkflow would have returned, on
 // the goroutine that delivers the completion, the cancellation, the context
 // error, or the dispatch failure.
-func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.InstanceID, oldEvents []*protos.HistoryEvent, newEvents []*protos.HistoryEvent, opts ExecuteOptions, done func(*protos.WorkflowResponse, error)) {
+func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.InstanceID, oldEvents []*protos.HistoryEvent, newEvents []*protos.HistoryEvent, opts ExecuteOptions, done func(*protos.WorkflowResponse, string, error)) {
 
 	req := &protos.WorkflowRequest{
 		InstanceId:        string(iid),
@@ -261,23 +263,26 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 		untrack()
 		if err != nil {
 			if errors.Is(err, api.ErrTaskCancelled) {
-				done(nil, errors.New("operation aborted"))
+				done(nil, token, errors.New("operation aborted"))
 				return
 			}
 			g.logger.Warnf("%s: failed before receiving workflow result", iid)
-			done(nil, err)
+			done(nil, token, err)
 			return
 		}
-		done(resp, nil)
+		done(resp, token, nil)
 	}
 	untrack = g.pendingWorkflows.add(string(iid), workItem, iid, 0, func() {
 		deliver(nil, api.ErrTaskCancelled)
 	})
 
-	wait.setDeregister(g.backend.OnWorkflowTaskCompletion(req, deliver))
 	wait.setStop(context.AfterFunc(ctx, func() {
 		deliver(nil, ctx.Err())
 	}))
+	wait.setDeregister(g.backend.OnWorkflowTaskCompletion(req, deliver))
+	if ctx.Err() != nil {
+		return
+	}
 
 	if err := g.dispatchWorkflowWorkItem(ctx, iid, workItem); err != nil {
 		g.logger.Warnf("%s: context canceled before dispatching workflow work item", iid)
@@ -287,7 +292,7 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 
 // executeActivityAsync is the event-driven form of ExecuteActivity, with the
 // same contract as executeWorkflowAsync.
-func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.InstanceID, e *protos.HistoryEvent, opts ExecuteOptions, done func(*protos.HistoryEvent, error)) {
+func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.InstanceID, e *protos.HistoryEvent, opts ExecuteOptions, done func(*protos.HistoryEvent, activityDispatch, error)) {
 
 	key := GetActivityExecutionKey(string(iid), e.EventId)
 
@@ -323,26 +328,33 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 		if !wait.settle() {
 			return
 		}
+		dispatch := activityDispatch{
+			completionToken:        token,
+			completionWaitsForSave: g.pendingActivities.completionWaitsForSave(workItem),
+		}
 		untrack()
 		if err != nil {
 			if errors.Is(err, api.ErrTaskCancelled) {
-				done(nil, errors.New("operation aborted"))
+				done(nil, dispatch, errors.New("operation aborted"))
 				return
 			}
 			g.logger.Warnf("%s/%s#%d: failed before receiving activity result", iid, task.Name, e.EventId)
-			done(nil, err)
+			done(nil, dispatch, err)
 			return
 		}
-		done(activityResponseEvent(e, task, resp), nil)
+		done(activityResponseEvent(e, task, resp), dispatch, nil)
 	}
 	untrack = g.pendingActivities.add(key, workItem, iid, e.EventId, func() {
 		deliver(nil, api.ErrTaskCancelled)
 	})
 
-	wait.setDeregister(g.backend.OnActivityCompletion(req, deliver))
 	wait.setStop(context.AfterFunc(ctx, func() {
 		deliver(nil, ctx.Err())
 	}))
+	wait.setDeregister(g.backend.OnActivityCompletion(req, deliver))
+	if ctx.Err() != nil {
+		return
+	}
 
 	select {
 	case <-ctx.Done():
@@ -381,7 +393,7 @@ func (executor *grpcExecutor) ExecuteWorkflow(ctx context.Context, iid api.Insta
 		err  error
 	}
 	resultCh := make(chan result, 1)
-	executor.executeWorkflowAsync(ctx, iid, oldEvents, newEvents, opts, func(resp *protos.WorkflowResponse, err error) {
+	executor.executeWorkflowAsync(ctx, iid, oldEvents, newEvents, opts, func(resp *protos.WorkflowResponse, _ string, err error) {
 		resultCh <- result{resp: resp, err: err}
 	})
 	r := <-resultCh
@@ -395,7 +407,7 @@ func (executor *grpcExecutor) ExecuteActivity(ctx context.Context, iid api.Insta
 		err   error
 	}
 	resultCh := make(chan result, 1)
-	executor.executeActivityAsync(ctx, iid, e, opts, func(event *protos.HistoryEvent, err error) {
+	executor.executeActivityAsync(ctx, iid, e, opts, func(event *protos.HistoryEvent, _ activityDispatch, err error) {
 		resultCh <- result{event: event, err: err}
 	})
 	r := <-resultCh
@@ -640,6 +652,7 @@ func (g *grpcExecutor) dispatchToStream(
 		ss.applyStatefulHistory(x.WorkflowRequest)
 	case *protos.WorkItem_ActivityRequest:
 		g.pendingActivities.dispatched(wi, streamID)
+		g.pendingActivities.setCompletionWaitsForSave(wi, ss.activityCompletionWaitsForSave)
 	}
 
 	if err := g.sendWorkItem(stream, wi, outCh, sendFailed); err != nil {
@@ -782,7 +795,9 @@ func (g *grpcExecutor) StartInstance(ctx context.Context, req *protos.CreateInst
 				},
 				ParentTraceContext:      helpers.TraceContextFromSpan(span),
 				ScheduledStartTimestamp: req.ScheduledStartTimestamp,
-				Priority:                clonePriority(req.GetPriority()),
+				Priority:                proto.CloneOf(req.GetPriority()),
+				Tags:                    maps.Clone(req.GetTags()),
+				Ordering:                req.GetOrdering(),
 			},
 		},
 		Router: req.GetRouter(),
@@ -798,7 +813,7 @@ func (g *grpcExecutor) StartInstance(ctx context.Context, req *protos.CreateInst
 		return nil, fmt.Errorf("failed to create workflow instance: %w", err)
 	}
 
-	if req.ScheduledStartTimestamp == nil && !g.skipWaitForInstanceStart && !staged {
+	if req.ScheduledStartTimestamp == nil && req.GetOrdering() == nil && !g.skipWaitForInstanceStart && !staged {
 		_, err := g.WaitForInstanceStart(ctx, &protos.GetInstanceRequest{InstanceId: instanceID, Router: req.GetRouter()})
 		if err != nil {
 			return nil, err
