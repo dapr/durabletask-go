@@ -47,6 +47,12 @@ type streamState struct {
 	// work items to keep the stream from looking idle to proxies.
 	healthPing bool
 
+	// activityCompletionWaitsForSave is true if the worker advertised
+	// WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE, so the backend may
+	// answer CompleteActivityTask for an activity sent on this stream only
+	// once its result is recorded in the workflow that scheduled it.
+	activityCompletionWaitsForSave bool
+
 	// warm maps an instance ID to the number of committed (past) history events
 	// this stream is believed to already hold for it, i.e. the length of the
 	// pastEvents prefix that may be omitted on the next turn. Only accessed from
@@ -92,6 +98,8 @@ func newStreamState(id string, req *protos.GetWorkItemsRequest) *streamState {
 			s.statefulHistory = true
 		case protos.WorkerCapability_WORKER_CAPABILITY_HEALTH_PING:
 			s.healthPing = true
+		case protos.WorkerCapability_WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE:
+			s.activityCompletionWaitsForSave = true
 		}
 	}
 	return s

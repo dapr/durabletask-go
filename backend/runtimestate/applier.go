@@ -15,12 +15,15 @@ package runtimestate
 
 import (
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/helpers"
 	"github.com/dapr/durabletask-go/api/protos"
 	"github.com/dapr/durabletask-go/backend/runtimestate/dedup"
@@ -137,6 +140,12 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 									ExecutionId: wrapperspb.String(uuid.New().String()),
 								},
 								ParentTraceContext: newParentTraceContext,
+								Priority:           api.ResolvePriority(s.StartEvent.Priority, nil),
+								// Tags describe the instance, not one
+								// execution of it, so the next execution
+								// keeps them.
+								Tags:     maps.Clone(s.StartEvent.GetTags()),
+								Ordering: s.StartEvent.GetOrdering(),
 							},
 						},
 						Router: action.Router,
@@ -265,6 +274,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						Input:                   scheduleTask.Input,
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: scheduleTask.HistoryPropagationScope,
+						Priority:                api.ResolvePriority(scheduleTask.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -296,6 +306,9 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 			if createSO.InstanceId == "" {
 				createSO.InstanceId = helpers.GenerateChildWorkflowInstanceID(s.InstanceId, action.Id)
 			}
+			// The child starts with the parent's values for the tags the
+			// call names, and the parent's history records them for a rerun.
+			tags := inheritedTags(s.StartEvent.GetTags(), createSO.GetInheritedTags())
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
@@ -308,6 +321,8 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 						ParentTraceContext:      currentTraceContext,
 						HistoryPropagationScope: createSO.HistoryPropagationScope,
 						RetryParentInstanceInfo: createSO.GetRetryParentInstanceInfo(),
+						Tags:                    tags,
+						Priority:                api.ResolvePriority(createSO.Priority, nil),
 					},
 				},
 				Router: action.Router,
@@ -328,6 +343,8 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: wrapperspb.String(uuid.New().String()),
 						},
 						ParentTraceContext: currentTraceContext,
+						Priority:           api.ResolvePriority(createSO.Priority, s.StartEvent.Priority),
+						Tags:               maps.Clone(tags),
 					},
 				},
 				Router: action.Router,
@@ -362,12 +379,16 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 				return result, fmt.Errorf("CreateDetachedWorkflowAction requires an instance ID")
 			}
 
+			priority := api.ResolvePriority(createDetached.Priority, nil)
 			_ = AddEvent(s, &protos.HistoryEvent{
 				EventId:   action.Id,
 				Timestamp: timestamppb.New(time.Now()),
 				EventType: &protos.HistoryEvent_DetachedWorkflowInstanceCreated{
 					DetachedWorkflowInstanceCreated: &protos.DetachedWorkflowInstanceCreatedEvent{
 						InstanceId: createDetached.InstanceId,
+						Name:       createDetached.Name,
+						Version:    createDetached.Version,
+						Priority:   priority,
 					},
 				},
 				Router: action.Router,
@@ -424,6 +445,7 @@ func (a *Applier) Actions(s *protos.WorkflowRuntimeState, customStatus *wrappers
 							ExecutionId: executionID,
 						},
 						ParentTraceContext: traceContext,
+						Priority:           proto.CloneOf(priority),
 						// ParentInstance is intentionally left nil: the
 						// detached workflow has no parent linkage.
 					},
@@ -519,4 +541,21 @@ func parentInstanceInfo(parentNamespace string, action *protos.WorkflowAction, s
 		pi.AppNamespace = ptr.Of(parentNamespace)
 	}
 	return pi
+}
+
+// inheritedTags is the values in parent of the tags names lists, in a new map.
+// Nil when parent has none of them.
+func inheritedTags(parent map[string]string, names []string) map[string]string {
+	var tags map[string]string
+	for _, name := range names {
+		value, ok := parent[name]
+		if !ok {
+			continue
+		}
+		if tags == nil {
+			tags = make(map[string]string, len(names))
+		}
+		tags[name] = value
+	}
+	return tags
 }

@@ -167,11 +167,22 @@ func WithRawChildWorkflowInput(input *wrapperspb.StringValue) ChildWorkflowOptio
 	return ChildWorkflowOption(task.WithRawChildWorkflowInput(input))
 }
 
+// WithChildWorkflowInheritedTags names tags of the calling workflow that the
+// child workflow starts with too. See task.WithChildWorkflowInheritedTags.
+func WithChildWorkflowInheritedTags(names ...string) ChildWorkflowOption {
+	return ChildWorkflowOption(task.WithChildWorkflowInheritedTags(names...))
+}
+
 // WithChildWorkflowInstanceID is a functional option type for the
 // CallChildWorkflow workflow method that specifies the instance ID of the
 // child-workflow.
 func WithChildWorkflowInstanceID(instanceID string) ChildWorkflowOption {
 	return ChildWorkflowOption(task.WithChildWorkflowInstanceID(instanceID))
+}
+
+// WithChildWorkflowPriority sets the child's level, else it inherits the parent's.
+func WithChildWorkflowPriority(level PriorityLevel) ChildWorkflowOption {
+	return ChildWorkflowOption(task.WithChildWorkflowPriority(level))
 }
 
 func WithChildWorkflowRetryPolicy(policy *RetryPolicy) ChildWorkflowOption {

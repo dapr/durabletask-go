@@ -67,6 +67,10 @@ func verifySignature(s *signer.Signer, sig *protos.HistorySignature, certs []*pr
 		return zero, fmt.Errorf("failed to parse certificate: %w", err)
 	}
 
+	if err := checkSignatureAlgorithm(sig.GetAlgorithm(), leaf); err != nil {
+		return zero, err
+	}
+
 	start := sig.GetStartEventIndex()
 	count := sig.GetEventCount()
 	total := uint64(len(allRawEvents))
@@ -257,4 +261,67 @@ func parseCertificateChainDER(chainDER []byte) (*x509.Certificate, error) {
 	}
 
 	return x509.ParseCertificate(raw.FullBytes)
+}
+
+var signatureAlgorithms = map[signer.Algorithm]protos.SignatureAlgorithm{
+	signer.AlgorithmEd25519:           protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519,
+	signer.AlgorithmECDSASHA256ASN1:   protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_ECDSA_SHA256_ASN1,
+	signer.AlgorithmRSAPKCS1v15SHA256: protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_RSA_PKCS1V15_SHA256,
+	signer.AlgorithmMLDSA65:           protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_MLDSA65,
+	signer.AlgorithmMLDSA87:           protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_MLDSA87,
+}
+
+// signatureAlgorithm returns the algorithm the signer uses with the key of
+// the given leaf certificate.
+func signatureAlgorithm(leaf *x509.Certificate) (protos.SignatureAlgorithm, error) {
+	alg, err := signer.AlgorithmOf(leaf.PublicKey)
+	if err != nil {
+		return 0, err
+	}
+	a, ok := signatureAlgorithms[alg]
+	if !ok {
+		return 0, fmt.Errorf("unsupported signature algorithm %q", alg)
+	}
+	return a, nil
+}
+
+// chainSignatureAlgorithm is signatureAlgorithm for the leaf of a DER
+// certificate chain.
+func chainSignatureAlgorithm(chainDER []byte) (protos.SignatureAlgorithm, error) {
+	leaf, err := parseCertificateChainDER(chainDER)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse certificate: %w", err)
+	}
+	return signatureAlgorithm(leaf)
+}
+
+// checkSignatureAlgorithm rejects a declared algorithm that disagrees with
+// the key type of the leaf certificate. Nothing signs the declared value, so
+// the certificate is the authority. Unspecified is accepted: signatures
+// written before the field existed do not carry it.
+func checkSignatureAlgorithm(declared protos.SignatureAlgorithm, leaf *x509.Certificate) error {
+	if declared == protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_UNSPECIFIED {
+		return nil
+	}
+	implied, err := signatureAlgorithm(leaf)
+	if err != nil {
+		return err
+	}
+	if declared != implied {
+		return fmt.Errorf("signature algorithm %v does not match certificate key type (%v)", declared, implied)
+	}
+	return nil
+}
+
+// checkChainSignatureAlgorithm is checkSignatureAlgorithm for the leaf of a
+// DER certificate chain.
+func checkChainSignatureAlgorithm(declared protos.SignatureAlgorithm, chainDER []byte) error {
+	if declared == protos.SignatureAlgorithm_SIGNATURE_ALGORITHM_UNSPECIFIED {
+		return nil
+	}
+	leaf, err := parseCertificateChainDER(chainDER)
+	if err != nil {
+		return fmt.Errorf("failed to parse certificate: %w", err)
+	}
+	return checkSignatureAlgorithm(declared, leaf)
 }

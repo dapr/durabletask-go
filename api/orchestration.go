@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -92,12 +94,95 @@ func WithRawInput(rawInput *wrapperspb.StringValue) NewWorkflowOptions {
 	}
 }
 
+// WithPriority sets the caller's priority level.
+func WithPriority(level protos.PriorityLevel) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		p, err := NewPriority(level)
+		if err != nil {
+			return err
+		}
+		req.Priority = p
+		return nil
+	}
+}
+
+// NewPriority builds a Priority from a level, nil for an unspecified level, and
+// rejects a level the enum does not have.
+func NewPriority(level protos.PriorityLevel) (*protos.Priority, error) {
+	if level == protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED {
+		return nil, nil
+	}
+	p := &protos.Priority{PriorityLevel: level.Enum()}
+	if err := ValidatePriority(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ResolvePriority is the call's priority, else the parent's. A level the enum
+// does not have counts as unset, on either.
+func ResolvePriority(call, parent *protos.Priority) *protos.Priority {
+	for _, p := range []*protos.Priority{call, parent} {
+		if p.GetPriorityLevel() != protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED && ValidatePriority(p) == nil {
+			return proto.CloneOf(p)
+		}
+	}
+	return nil
+}
+
+// ValidatePriority rejects a level the enum does not have.
+func ValidatePriority(p *protos.Priority) error {
+	if p == nil {
+		return nil
+	}
+	if _, ok := protos.PriorityLevel_name[int32(p.GetPriorityLevel())]; !ok {
+		return fmt.Errorf("unknown priority level %d", p.GetPriorityLevel())
+	}
+	return nil
+}
+
 // WithStartTime configures a start time at which the workflow should start running.
 // Note that the actual start time could be later than the specified start time if the
 // task hub is under load or if the app is not running at the specified start time.
 func WithStartTime(startTime time.Time) NewWorkflowOptions {
 	return func(req *protos.CreateInstanceRequest) error {
 		req.ScheduledStartTimestamp = timestamppb.New(startTime)
+		return nil
+	}
+}
+
+// OrderingFailurePolicy is what a workflow does when the workflow before it
+// under its ordering key ran and did not complete successfully.
+type OrderingFailurePolicy = protos.OrderingFailurePolicy
+
+const (
+	// OrderingFailurePolicyContinue runs the workflow anyway. The default.
+	OrderingFailurePolicyContinue = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_CONTINUE
+	// OrderingFailurePolicyBlock keeps the workflow pending, holding up the
+	// key, until the failed workflow is started again under its instance ID
+	// and completes, or is purged.
+	OrderingFailurePolicyBlock = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_BLOCK
+	// OrderingFailurePolicyCancel completes the workflow as terminated
+	// without running it.
+	OrderingFailurePolicyCancel = protos.OrderingFailurePolicy_ORDERING_FAILURE_POLICY_CANCEL
+)
+
+// Ordering queues a workflow behind every other workflow of the same app
+// started with the same key: it stays pending and runs only once each
+// workflow accepted before it under the key has finished. The Dapr backend
+// enforces it.
+type Ordering struct {
+	// Key names the queue.
+	Key string
+	// OnPredecessorFailure is what the workflow does when the workflow
+	// before it under the key did not complete successfully.
+	OnPredecessorFailure OrderingFailurePolicy
+}
+
+// WithOrdering queues the workflow under o.
+func WithOrdering(o Ordering) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Ordering = &protos.WorkflowOrdering{Key: o.Key, OnPredecessorFailure: ptr.Of(o.OnPredecessorFailure)}
 		return nil
 	}
 }
@@ -110,6 +195,15 @@ func WithStartTime(startTime time.Time) NewWorkflowOptions {
 func WithEnforceUniqueInstanceID() NewWorkflowOptions {
 	return func(req *protos.CreateInstanceRequest) error {
 		req.EnforceUniqueInstanceId = true
+		return nil
+	}
+}
+
+// WithTags sets tags on the workflow instance. They are recorded on its
+// ExecutionStarted event and carried across ContinueAsNew.
+func WithTags(tags map[string]string) NewWorkflowOptions {
+	return func(req *protos.CreateInstanceRequest) error {
+		req.Tags = maps.Clone(tags)
 		return nil
 	}
 }

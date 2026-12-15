@@ -46,6 +46,38 @@ func WithStartTime(startTime time.Time) NewWorkflowOptions {
 	return NewWorkflowOptions(api.WithStartTime(startTime))
 }
 
+type (
+	Ordering              = api.Ordering
+	OrderingFailurePolicy = api.OrderingFailurePolicy
+	PriorityLevel         = protos.PriorityLevel
+)
+
+const (
+	PriorityLevelUnspecified = protos.PriorityLevel_PRIORITY_LEVEL_UNSPECIFIED
+	PriorityLevelCritical    = protos.PriorityLevel_PRIORITY_LEVEL_CRITICAL
+	PriorityLevelHigh        = protos.PriorityLevel_PRIORITY_LEVEL_HIGH
+	PriorityLevelNormal      = protos.PriorityLevel_PRIORITY_LEVEL_NORMAL
+	PriorityLevelLow         = protos.PriorityLevel_PRIORITY_LEVEL_LOW
+	PriorityLevelBackground  = protos.PriorityLevel_PRIORITY_LEVEL_BACKGROUND
+)
+
+// WithPriority starts the workflow at a priority level.
+func WithPriority(level PriorityLevel) NewWorkflowOptions {
+	return NewWorkflowOptions(api.WithPriority(level))
+}
+
+const (
+	OrderingFailurePolicyContinue = api.OrderingFailurePolicyContinue
+	OrderingFailurePolicyBlock    = api.OrderingFailurePolicyBlock
+	OrderingFailurePolicyCancel   = api.OrderingFailurePolicyCancel
+)
+
+// WithOrdering queues the workflow under o: it stays pending and runs only
+// once each workflow accepted before it under the key has finished.
+func WithOrdering(o Ordering) NewWorkflowOptions {
+	return NewWorkflowOptions(api.WithOrdering(o))
+}
+
 // WithFetchPayloads configures whether to load workflow inputs, outputs, and
 // custom status values, which could be large.
 func WithFetchPayloads(fetchPayloads bool) FetchWorkflowMetadataOptions {
