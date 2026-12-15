@@ -27,9 +27,9 @@ import (
 
 // A turn that runs again schedules its activities with the TaskExecutionIds
 // its lost run dispatched, so the backend recognises the repeat. Another
-// execution of the same instance ID, a rerun (another instance ID with the
-// execution ID copied), and another activity at the same sequence number get
-// other IDs.
+// execution of the same instance ID, the same execution ID under another
+// instance ID, and another activity at the same sequence number get other
+// IDs. Without an execution ID they are random.
 func TestTaskExecutionIdIsStableAcrossRuns(t *testing.T) {
 	r := NewTaskRegistry()
 	fan := func(first, second string) Workflow {
@@ -69,4 +69,5 @@ func TestTaskExecutionIdIsStableAcrossRuns(t *testing.T) {
 		assert.NotEqual(t, first[0], other[0], "another task reused a TaskExecutionId")
 		assert.NotEqual(t, first[1], other[1], "another task reused a TaskExecutionId")
 	}
+	assert.NotEqual(t, ids("id", ""), ids("id", ""), "without an execution ID the TaskExecutionIds are not random")
 }

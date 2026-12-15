@@ -443,11 +443,12 @@ func (ctx *WorkflowContext) CallActivity(activity interface{}, opts ...CallActiv
 // schedules next, which runs name. It is derived from the instance ID, the
 // execution ID, the task's sequence number and name, so when a turn that was
 // not saved runs again, the task it schedules carries the ID its lost run
-// dispatched, and the backend recognises the dispatch as a repeat. Another
-// execution of the instance ID (a recreated instance, a ContinueAsNew
-// generation) has another execution ID, and a rerun, which copies the
-// execution ID, has another instance ID, so their tasks never share an ID
-// with this execution's. Without an execution ID it is random.
+// dispatched, and the backend recognises the dispatch as a repeat. The IDs are
+// only as unique as the execution ID: the backend must give every execution
+// its own, including a recreated instance, a ContinueAsNew generation and
+// each rerun, even one into an instance ID an earlier rerun used. Then no
+// other execution's tasks share an ID with this execution's. Without an
+// execution ID it is random.
 func (ctx *WorkflowContext) nextTaskExecutionID(name string) string {
 	if ctx.executionID == "" {
 		return uuid.NewString()
