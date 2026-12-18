@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/dapr/durabletask-go/api"
@@ -50,10 +51,14 @@ func (s *workItemsStream) Send(wi *protos.WorkItem) error {
 	}
 }
 
-func taskScheduled(taskID int32) *protos.HistoryEvent {
+func taskScheduled(taskID int32, taskExecutionID string, stamp *timestamppb.Timestamp) *protos.HistoryEvent {
 	return &protos.HistoryEvent{
 		EventId:   taskID,
-		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{Name: "act"}},
+		Timestamp: stamp,
+		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{
+			Name:            "act",
+			TaskExecutionId: taskExecutionID,
+		}},
 	}
 }
 
@@ -61,19 +66,16 @@ func taskScheduled(taskID int32) *protos.HistoryEvent {
 // instance is recreated while its previous run's activity is still running:
 // each must settle on its own response and none may be left waiting.
 func Test_concurrentExecutionsOfSameActivityAllSettle(t *testing.T) {
-	be := &tasksOnlyBackend{tasks: local.NewTasksBackend()}
-	exec, _ := backend.NewGrpcExecutor(be, backend.DefaultLogger())
-	server := exec.(protos.TaskHubSidecarServiceServer)
+	h := newHost(t)
+	ctx := t.Context()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	stream := &workItemsStream{ctx: ctx, items: make(chan *protos.WorkItem, 2)}
-	go func() { _ = server.GetWorkItems(&protos.GetWorkItemsRequest{}, stream) }()
-
+	// The previous run's TaskScheduled event and the recreated instance's
+	// one have the same task ID and different timestamps.
 	results := make(chan string, 2)
-	for range 2 {
+	for i := range 2 {
+		event := taskScheduled(0, "", timestamppb.New(time.Unix(1700000000, int64(i))))
 		go func() {
-			ev, err := exec.ExecuteActivity(ctx, api.InstanceID("wf1"), taskScheduled(0), backend.ExecuteOptions{})
+			ev, err := h.exec.ExecuteActivity(ctx, api.InstanceID("wf1"), event, backend.ExecuteOptions{})
 			if assert.NoError(t, err) {
 				results <- ev.GetTaskCompleted().GetResult().GetValue()
 			}
@@ -83,7 +85,7 @@ func Test_concurrentExecutionsOfSameActivityAllSettle(t *testing.T) {
 	var tokens []string
 	for range 2 {
 		select {
-		case wi := <-stream.items:
+		case wi := <-h.stream.items:
 			tokens = append(tokens, wi.GetCompletionToken())
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "work item was not dispatched")
@@ -92,7 +94,7 @@ func Test_concurrentExecutionsOfSameActivityAllSettle(t *testing.T) {
 	require.NotEqual(t, tokens[0], tokens[1])
 
 	for _, token := range tokens {
-		require.NoError(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+		require.NoError(t, h.be.CompleteActivityTask(ctx, &protos.ActivityResponse{
 			InstanceId:      "wf1",
 			TaskId:          0,
 			Result:          wrapperspb.String(token),
@@ -106,38 +108,33 @@ func Test_concurrentExecutionsOfSameActivityAllSettle(t *testing.T) {
 		}
 	}
 
-	require.Error(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{InstanceId: "wf1", TaskId: 0}))
+	require.Error(t, h.be.CompleteActivityTask(ctx, &protos.ActivityResponse{InstanceId: "wf1", TaskId: 0}))
 }
 
 // A worker that does not echo completion tokens cannot say which of several
 // pending executions a response belongs to, so none may adopt it.
 func Test_tokenlessResponseCancelsConcurrentExecutions(t *testing.T) {
-	be := &tasksOnlyBackend{tasks: local.NewTasksBackend()}
-	exec, _ := backend.NewGrpcExecutor(be, backend.DefaultLogger())
-	server := exec.(protos.TaskHubSidecarServiceServer)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	stream := &workItemsStream{ctx: ctx, items: make(chan *protos.WorkItem, 2)}
-	go func() { _ = server.GetWorkItems(&protos.GetWorkItemsRequest{}, stream) }()
+	h := newHost(t)
+	ctx := t.Context()
 
 	errs := make(chan error, 2)
-	for range 2 {
+	for i := range 2 {
+		event := taskScheduled(0, "", timestamppb.New(time.Unix(1700000000, int64(i))))
 		go func() {
-			_, err := exec.ExecuteActivity(ctx, api.InstanceID("wf1"), taskScheduled(0), backend.ExecuteOptions{})
+			_, err := h.exec.ExecuteActivity(ctx, api.InstanceID("wf1"), event, backend.ExecuteOptions{})
 			errs <- err
 		}()
 	}
 
 	for range 2 {
 		select {
-		case <-stream.items:
+		case <-h.stream.items:
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "work item was not dispatched")
 		}
 	}
 
-	require.ErrorIs(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{
+	require.ErrorIs(t, h.be.CompleteActivityTask(ctx, &protos.ActivityResponse{
 		InstanceId: "wf1",
 		TaskId:     0,
 		Result:     wrapperspb.String("ambiguous"),
@@ -151,5 +148,5 @@ func Test_tokenlessResponseCancelsConcurrentExecutions(t *testing.T) {
 		}
 	}
 
-	require.Error(t, be.CompleteActivityTask(ctx, &protos.ActivityResponse{InstanceId: "wf1", TaskId: 0}))
+	require.Error(t, h.be.CompleteActivityTask(ctx, &protos.ActivityResponse{InstanceId: "wf1", TaskId: 0}))
 }

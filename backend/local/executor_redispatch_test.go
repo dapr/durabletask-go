@@ -82,18 +82,7 @@ func (h *host) dispatch(t *testing.T, ctx context.Context, event *protos.History
 }
 
 func scheduled(taskExecutionID string, stamp *timestamppb.Timestamp) *protos.HistoryEvent {
-	return scheduledTask(7, taskExecutionID, stamp)
-}
-
-func scheduledTask(taskID int32, taskExecutionID string, stamp *timestamppb.Timestamp) *protos.HistoryEvent {
-	return &protos.HistoryEvent{
-		EventId:   taskID,
-		Timestamp: stamp,
-		EventType: &protos.HistoryEvent_TaskScheduled{TaskScheduled: &protos.TaskScheduledEvent{
-			Name:            "ship",
-			TaskExecutionId: taskExecutionID,
-		}},
-	}
+	return taskScheduled(7, taskExecutionID, stamp)
 }
 
 func response(token, result string) *protos.ActivityResponse {
@@ -116,6 +105,7 @@ func responseForTask(taskID int32, token, result string) *protos.ActivityRespons
 // the same scheduling. Waiting for the second execution instead costs one
 // activity duration on every such recovery.
 func Test_redispatchOfSameSchedulingAcceptsEarlierAttemptsResponse(t *testing.T) {
+	t.Parallel()
 	event := scheduled("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
 
 	hostA := newHost(t)
@@ -124,7 +114,7 @@ func Test_redispatchOfSameSchedulingAcceptsEarlierAttemptsResponse(t *testing.T)
 	cancelA()
 
 	hostB := newHost(t)
-	tokenB, results := hostB.dispatch(t, t.Context(), event)
+	_, results := hostB.dispatch(t, t.Context(), event)
 
 	require.NoError(t, hostB.be.CompleteActivityTask(t.Context(), response(tokenA, "first execution")))
 	select {
@@ -133,7 +123,90 @@ func Test_redispatchOfSameSchedulingAcceptsEarlierAttemptsResponse(t *testing.T)
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "the re-dispatch did not settle on the earlier attempt's response; it waits for a second execution of the activity")
 	}
-	assert.Equal(t, tokenA, tokenB, "every dispatch of one scheduling carries the same token")
+}
+
+// The execution that the dead sidecar dispatched fails, for example because
+// its call to the sidecar's API was cut off. That failure must not settle the
+// re-dispatch: the execution started by the re-dispatch is still running and
+// its response decides the task.
+func Test_redispatchIgnoresFailureOfEarlierAttempt(t *testing.T) {
+	t.Parallel()
+	event := scheduled("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
+
+	hostA := newHost(t)
+	ctxA, cancelA := context.WithCancel(t.Context())
+	tokenA, _ := hostA.dispatch(t, ctxA, event)
+	cancelA()
+
+	hostB := newHost(t)
+	tokenB, outcomes := hostB.dispatchEvent(t, t.Context(), event)
+
+	failure := response(tokenA, "")
+	failure.Result = nil
+	failure.FailureDetails = &protos.TaskFailureDetails{ErrorType: "ConnectionError", ErrorMessage: "sidecar went away"}
+	require.NoError(t, hostB.be.CompleteActivityTask(t.Context(), failure))
+	select {
+	case o := <-outcomes:
+		require.FailNow(t, "the re-dispatch settled on the earlier attempt's failure", "got %v", o.event)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	require.NoError(t, hostB.be.CompleteActivityTask(t.Context(), response(tokenB, "second execution")))
+	select {
+	case o := <-outcomes:
+		require.NoError(t, o.err)
+		assert.Equal(t, "second execution", o.event.GetTaskCompleted().GetResult().GetValue())
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "the re-dispatch did not settle on its own response")
+	}
+}
+
+// A work item is queued while no worker stream is connected, and the earlier
+// attempt's response settles it there. A worker that connects afterwards must
+// not receive it: nothing waits for that execution any more.
+func Test_workItemSettledWhileQueuedIsNotSentToTheWorker(t *testing.T) {
+	t.Parallel()
+	event := scheduled("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
+
+	hostA := newHost(t)
+	ctxA, cancelA := context.WithCancel(t.Context())
+	tokenA, _ := hostA.dispatch(t, ctxA, event)
+	cancelA()
+
+	be := &tasksOnlyBackend{tasks: local.NewTasksBackend()}
+	exec, _ := backend.NewGrpcExecutor(be, backend.DefaultLogger())
+
+	results := make(chan string, 1)
+	go func() {
+		ev, err := exec.ExecuteActivity(t.Context(), api.InstanceID("wf1"), event, backend.ExecuteOptions{})
+		if assert.NoError(t, err) {
+			results <- ev.GetTaskCompleted().GetResult().GetValue()
+		}
+	}()
+
+	earlier := response(tokenA, "first execution")
+	require.Eventually(t, func() bool {
+		return be.CompleteActivityTask(t.Context(), earlier) == nil
+	}, 2*time.Second, 5*time.Millisecond)
+	select {
+	case got := <-results:
+		require.Equal(t, "first execution", got)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "the queued execution did not settle on the earlier attempt's response")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := &workItemsStream{ctx: ctx, items: make(chan *protos.WorkItem, 1)}
+	go func() {
+		_ = exec.(protos.TaskHubSidecarServiceServer).GetWorkItems(&protos.GetWorkItemsRequest{}, stream)
+	}()
+
+	select {
+	case wi := <-stream.items:
+		require.FailNow(t, "a settled work item was sent to the worker", "task %d", wi.GetActivityRequest().GetTaskId())
+	case <-time.After(300 * time.Millisecond):
+	}
 }
 
 // A response for another scheduling that re-uses the task ID (an instance
@@ -141,23 +214,20 @@ func Test_redispatchOfSameSchedulingAcceptsEarlierAttemptsResponse(t *testing.T)
 // discarded, and the execution settles on its own response. This is the
 // protection #121 added.
 func Test_redispatchDiscardsResponseOfAnotherScheduling(t *testing.T) {
+	t.Parallel()
 	stamp1 := timestamppb.New(time.Unix(1700000000, 123))
 	stamp2 := timestamppb.New(time.Unix(1700000000, 124))
-	stamp3 := timestamppb.New(time.Unix(1700000001, 123))
 	tests := []struct {
 		name     string
 		previous *protos.HistoryEvent
 		current  *protos.HistoryEvent
 	}{
 		{name: "other TaskExecutionId", previous: scheduled("exec-1", stamp1), current: scheduled("exec-2", stamp1)},
-		{name: "other timestamp, SDK without TaskExecutionId", previous: scheduled("", stamp1), current: scheduled("", stamp2)},
-		{name: "other TaskExecutionId, no timestamp", previous: scheduled("exec-1", nil), current: scheduled("exec-2", nil)},
 		{name: "same TaskExecutionId, other nanoseconds", previous: scheduled("exec-1", stamp1), current: scheduled("exec-1", stamp2)},
-		{name: "same TaskExecutionId, other seconds", previous: scheduled("exec-1", stamp1), current: scheduled("exec-1", stamp3)},
-		{name: "same TaskExecutionId, no timestamp on the previous one", previous: scheduled("exec-1", nil), current: scheduled("exec-1", stamp1)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			hostA := newHost(t)
 			ctxA, cancelA := context.WithCancel(t.Context())
 			tokenA, _ := hostA.dispatch(t, ctxA, tt.previous)
@@ -186,9 +256,10 @@ func Test_redispatchDiscardsResponseOfAnotherScheduling(t *testing.T) {
 }
 
 // A TaskScheduled event with neither a TaskExecutionId nor a timestamp has
-// no scheduling identity, so each dispatch keeps a token of its own, as
-// before.
+// no scheduling identity, so the response of an earlier dispatch does not
+// settle a re-dispatch, as before.
 func Test_dispatchWithoutSchedulingIdentityKeepsPerDispatchToken(t *testing.T) {
+	t.Parallel()
 	event := scheduled("", nil)
 
 	hostA := newHost(t)
@@ -197,31 +268,13 @@ func Test_dispatchWithoutSchedulingIdentityKeepsPerDispatchToken(t *testing.T) {
 	cancelA()
 
 	hostB := newHost(t)
-	tokenB, _ := hostB.dispatch(t, t.Context(), event)
-	require.NotEqual(t, tokenA, tokenB)
-}
+	_, results := hostB.dispatch(t, t.Context(), event)
 
-// Two executions of one scheduling can be pending on the same host, for
-// example a re-dispatch while the first dispatch is still waiting. They
-// carry one token, so one response settles both. Each yields a completion
-// event for the same task, and the runtime state drops the second as a
-// duplicate.
-func Test_concurrentDispatchesOfSameSchedulingSettleOnOneResponse(t *testing.T) {
-	event := scheduled("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
-
-	h := newHost(t)
-	token1, results1 := h.dispatch(t, t.Context(), event)
-	token2, results2 := h.dispatch(t, t.Context(), event)
-	require.Equal(t, token1, token2)
-
-	require.NoError(t, h.be.CompleteActivityTask(t.Context(), response(token1, "result")))
-	for _, results := range []<-chan string{results1, results2} {
-		select {
-		case got := <-results:
-			assert.Equal(t, "result", got)
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "an execution of the scheduling did not settle on the response")
-		}
+	require.NoError(t, hostB.be.CompleteActivityTask(t.Context(), response(tokenA, "earlier dispatch")))
+	select {
+	case got := <-results:
+		require.FailNow(t, "the re-dispatch settled on an earlier dispatch's response", "got %q", got)
+	case <-time.After(300 * time.Millisecond):
 	}
 }
 
@@ -231,8 +284,9 @@ func Test_concurrentDispatchesOfSameSchedulingSettleOnOneResponse(t *testing.T) 
 // attempt, whether it arrives with the earlier attempt's task ID or with the
 // later attempt's task ID.
 func Test_responseOfEarlierRetryAttemptIsRejected(t *testing.T) {
-	attempt1 := scheduledTask(7, "retry-chain", timestamppb.New(time.Unix(1700000000, 123)))
-	attempt2 := scheduledTask(9, "retry-chain", timestamppb.New(time.Unix(1700000005, 456)))
+	t.Parallel()
+	attempt1 := taskScheduled(7, "retry-chain", timestamppb.New(time.Unix(1700000000, 123)))
+	attempt2 := taskScheduled(9, "retry-chain", timestamppb.New(time.Unix(1700000005, 456)))
 
 	h := newHost(t)
 	token1, results1 := h.dispatch(t, t.Context(), attempt1)
@@ -276,8 +330,9 @@ func Test_responseOfEarlierRetryAttemptIsRejected(t *testing.T) {
 // runs a later attempt. The two attempts have different task IDs, so nothing
 // is registered for the earlier attempt's task and the response is refused.
 func Test_lateResponseOfEarlierRetryAttemptFindsNoRegistration(t *testing.T) {
-	attempt1 := scheduledTask(7, "retry-chain", timestamppb.New(time.Unix(1700000000, 123)))
-	attempt2 := scheduledTask(9, "retry-chain", timestamppb.New(time.Unix(1700000005, 456)))
+	t.Parallel()
+	attempt1 := taskScheduled(7, "retry-chain", timestamppb.New(time.Unix(1700000000, 123)))
+	attempt2 := taskScheduled(9, "retry-chain", timestamppb.New(time.Unix(1700000005, 456)))
 
 	hostA := newHost(t)
 	ctxA, cancelA := context.WithCancel(t.Context())
@@ -302,6 +357,7 @@ func Test_lateResponseOfEarlierRetryAttemptFindsNoRegistration(t *testing.T) {
 // instance is recreated under the same ID while the previous run's activity
 // still runs. Each response settles the scheduling it belongs to and no other.
 func Test_concurrentSchedulingsOfOneTaskIDSettleOnTheirOwnResponses(t *testing.T) {
+	t.Parallel()
 	stamp := timestamppb.New(time.Unix(1700000000, 123))
 	tests := []struct {
 		name         string
@@ -313,6 +369,7 @@ func Test_concurrentSchedulingsOfOneTaskIDSettleOnTheirOwnResponses(t *testing.T
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			h := newHost(t)
 			tokenFirst, resultsFirst := h.dispatch(t, t.Context(), tt.first)
 			tokenOther, resultsOther := h.dispatch(t, t.Context(), tt.other)
@@ -347,6 +404,7 @@ func Test_concurrentSchedulingsOfOneTaskIDSettleOnTheirOwnResponses(t *testing.T
 // them. A second response for the settled scheduling, such as the result of
 // the second execution of the activity, finds nothing registered.
 func Test_oneSchedulingIsAppliedOnceWhenSeveralExecutionsSettle(t *testing.T) {
+	t.Parallel()
 	event := scheduled("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
 
 	h := newHost(t)

@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/dapr/durabletask-go/api"
 	"github.com/dapr/durabletask-go/api/protos"
 )
 
@@ -37,7 +39,7 @@ func Test_ActivitySchedulingID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, ActivitySchedulingID(tt.event))
-			assert.Equal(t, tt.want, ActivitySchedulingID(tt.event), "the token is a function of the scheduling, so a re-dispatch gets the same token")
+			assert.Equal(t, tt.want, ActivitySchedulingID(tt.event), "the ID is a function of the scheduling, so a re-dispatch gets the same ID")
 		})
 	}
 
@@ -85,7 +87,7 @@ func Test_ActivitySchedulingIDDistinguishesSchedulings(t *testing.T) {
 	}
 }
 
-// The token is a function of the scheduling only. The activity processor
+// The ID is a function of the scheduling only. The activity processor
 // rewrites the event's trace context before it dispatches, and other fields
 // can differ between a copy read from a reminder and one read from history.
 func Test_ActivitySchedulingIDIgnoresOtherEventFields(t *testing.T) {
@@ -103,5 +105,47 @@ func Test_ActivitySchedulingIDWithoutTaskScheduled(t *testing.T) {
 	for _, event := range []*protos.HistoryEvent{nil, {}} {
 		token := ActivitySchedulingID(event)
 		require.Len(t, token, 36, "an event with no scheduling identity gets a fresh UUID")
+	}
+}
+
+// When the result of an earlier attempt of the scheduling settles the task,
+// the dispatch reports that attempt's token. The backend uses it to match the
+// result to the worker call that sent it.
+func Test_executeActivityAsync_reportsTokenOfSettlingResponse(t *testing.T) {
+	fb := &fakeCallbackBackend{}
+	g := &grpcExecutor{
+		workItemQueue:     make(chan *protos.WorkItem, 1),
+		pendingWorkflows:  newPendingTasks(),
+		pendingActivities: newPendingTasks(),
+		streams:           &sync.Map{},
+		backend:           fb,
+		logger:            DefaultLogger(),
+	}
+	event := taskScheduledEvent("exec-1", timestamppb.New(time.Unix(1700000000, 123)))
+	earlier := ActivitySchedulingID(event) + "/earlier-attempt"
+
+	settled := make(chan activityDispatch, 1)
+	g.executeActivityAsync(t.Context(), api.InstanceID("wf1"), event, ExecuteOptions{}, func(_ *protos.HistoryEvent, dispatch activityDispatch, err error) {
+		assert.NoError(t, err)
+		settled <- dispatch
+	})
+	select {
+	case wi := <-g.workItemQueue:
+		require.NotEqual(t, earlier, wi.GetCompletionToken())
+	default:
+		t.Fatal("the work item must have been queued")
+	}
+
+	fb.deliverActivity(&protos.ActivityResponse{
+		InstanceId:      "wf1",
+		TaskId:          event.GetEventId(),
+		Result:          wrapperspb.String("result"),
+		CompletionToken: earlier,
+	})
+	select {
+	case dispatch := <-settled:
+		assert.Equal(t, earlier, dispatch.completionToken)
+	default:
+		t.Fatal("the earlier attempt's result must have settled the task")
 	}
 }

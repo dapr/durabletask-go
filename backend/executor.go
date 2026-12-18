@@ -309,12 +309,14 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 	}
 	// Same stale-response guard as executeWorkflowAsync: a mismatched token
 	// is another scheduling's response and must not settle this one. The
-	// token identifies the scheduling, not the dispatch attempt, so the
-	// response of an earlier attempt of the same TaskScheduled event (its
-	// host died, or its stream dropped, before the response came back)
-	// settles the re-dispatch instead of being discarded; see
-	// ActivitySchedulingID.
-	token := ActivitySchedulingID(e)
+	// token is the scheduling's identity (see ActivitySchedulingID) followed
+	// by a part of its own for this dispatch. A result from an earlier
+	// attempt of the same TaskScheduled event (its host died, or its stream
+	// dropped, before the response came back) settles the re-dispatch
+	// instead of being discarded. A failure from an earlier attempt does
+	// not: this dispatch's own execution is running and decides the task.
+	scheduling := ActivitySchedulingID(e)
+	token := scheduling + "/" + uuid.NewString()
 	workItem := &protos.WorkItem{
 		Request: &protos.WorkItem_ActivityRequest{
 			ActivityRequest: req,
@@ -325,16 +327,29 @@ func (g *grpcExecutor) executeActivityAsync(ctx context.Context, iid api.Instanc
 	wait := &asyncWait{}
 	var untrack func()
 	deliver := func(resp *protos.ActivityResponse, err error) {
-		if err == nil && resp.GetCompletionToken() != "" && resp.GetCompletionToken() != token {
-			g.logger.Warnf("%s/%s#%d: discarding activity response from another scheduling (completion token mismatch)", iid, task.Name, e.EventId)
-			// Registration stays armed; see the workflow deliver above.
-			return
+		if got := resp.GetCompletionToken(); err == nil && got != "" && got != token {
+			// An earlier attempt of this scheduling may settle the task with
+			// its result. Its failure may not: this attempt's own execution
+			// is running and decides the task.
+			i := strings.LastIndexByte(got, '/')
+			if i < 0 || got[:i] != scheduling || resp.GetFailureDetails() != nil {
+				g.logger.Warnf("%s/%s#%d: discarding activity response (completion token mismatch)", iid, task.Name, e.EventId)
+				// Registration stays armed; see the workflow deliver above.
+				return
+			}
 		}
 		if !wait.settle() {
 			return
 		}
+		// The token of the response the result was taken from, so that the
+		// backend matches the result to the worker call that sent it. It is
+		// an earlier attempt's token when that attempt settled the task.
+		completionToken := token
+		if got := resp.GetCompletionToken(); err == nil && got != "" {
+			completionToken = got
+		}
 		dispatch := activityDispatch{
-			completionToken:        token,
+			completionToken:        completionToken,
 			completionWaitsForSave: g.pendingActivities.completionWaitsForSave(workItem),
 		}
 		untrack()
@@ -451,17 +466,26 @@ func activityResponseEvent(e *protos.HistoryEvent, task *protos.TaskScheduledEve
 }
 
 // ActivitySchedulingID returns the identity of one scheduling of an activity,
-// that is, of one TaskScheduled event. The executor uses it as the completion
-// token of an activity dispatch. It is a function of the scheduling, not of
-// the dispatch attempt: every dispatch of one TaskScheduled event (a retry of
-// its run-activity reminder, a re-dispatch by the next host after a crash, a
-// janitor re-dispatch) carries the same token, so the response of an earlier
-// attempt settles the task and the current attempt's own execution is not
-// waited for. A later scheduling that re-uses the task ID under the same
-// instance ID (an instance recreated under the same ID, a continued-as-new
-// generation) carries another TaskExecutionId, or another timestamp when the
-// SDK predates TaskExecutionId, so its token differs and the stale-response
-// guard discards the earlier scheduling's response as before.
+// that is, of one TaskScheduled event. The completion token of an activity
+// dispatch starts with it, followed by a part of its own for the dispatch. It
+// is a function of the scheduling, not of the dispatch attempt: every
+// dispatch of one TaskScheduled event (a retry of its run-activity reminder, a
+// re-dispatch by the next host after a crash, a janitor re-dispatch) has the
+// same scheduling ID, so the result of an earlier attempt settles the task and
+// the current attempt's own execution is not waited for. A failure of an
+// earlier attempt does not settle the task. A later scheduling that re-uses
+// the task ID under the same instance ID (an instance recreated under the same
+// ID, a continued-as-new generation) carries another TaskExecutionId, or
+// another timestamp when the SDK predates TaskExecutionId, so its scheduling
+// ID differs and the stale-response guard discards the earlier scheduling's
+// response as before.
+//
+// When the result of an earlier attempt settles the task, the execution that
+// the current attempt started can still be running. The workflow then runs
+// its next steps while that execution runs, so the side effects of that
+// execution can occur after those of a later activity. Activities run at
+// least once, and code that relies on the order of side effects between two
+// activities must allow for this.
 //
 // A rerun copies the source run's execution ID and TaskExecutionId, so the
 // timestamp, which the rerun resets, is the field that separates two reruns
@@ -685,7 +709,13 @@ func (g *grpcExecutor) dispatchToStream(
 		// committed history prefix it already holds and send only the delta.
 		ss.applyStatefulHistory(x.WorkflowRequest)
 	case *protos.WorkItem_ActivityRequest:
-		g.pendingActivities.dispatched(wi, streamID)
+		// An activity item can settle while it waits in the queue, for
+		// example on the response of an earlier attempt of its scheduling, or
+		// when its context ends. Nothing waits for its execution any more,
+		// so it is not sent.
+		if !g.pendingActivities.dispatched(wi, streamID) {
+			return nil
+		}
 		g.pendingActivities.setCompletionWaitsForSave(wi, ss.activityCompletionWaitsForSave)
 	}
 
