@@ -24,6 +24,10 @@ type TaskHubGrpcClient struct {
 	logger                  backend.Logger
 	historyCacheConfig      workflowHistoryCacheConfig
 	statefulHistoryDisabled bool
+	reportTimeout           time.Duration
+	reportBudget            time.Duration
+	reportResetBackoff      time.Duration
+	reportResetCalm         time.Duration
 }
 
 // statefulHistoryEnabled reports whether the stateful-history optimization is active,
@@ -75,8 +79,12 @@ func WithWorkflowHistoryCacheMaxBytes(maxBytes int64) TaskHubGrpcClientOption {
 // The gRPC connection must be to a task hub worker that understands the Durable Task gRPC protocol.
 func NewTaskHubGrpcClient(cc grpc.ClientConnInterface, logger backend.Logger, opts ...TaskHubGrpcClientOption) *TaskHubGrpcClient {
 	c := &TaskHubGrpcClient{
-		client: protos.NewTaskHubSidecarServiceClient(cc),
-		logger: logger,
+		client:             protos.NewTaskHubSidecarServiceClient(cc),
+		logger:             logger,
+		reportTimeout:      defaultReportTimeout,
+		reportBudget:       defaultReportBudget,
+		reportResetBackoff: defaultReportResetBackoff,
+		reportResetCalm:    defaultReportResetCalm,
 		// historyCacheConfig zero value (all nil) means every parameter defaults.
 	}
 	for _, opt := range opts {
