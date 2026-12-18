@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -29,6 +33,132 @@ type workItemsStream interface {
 
 const keepaliveInterval = 30 * time.Second
 const keepaliveTimeout = 5 * time.Second
+
+// A report that failed is sent again after reportRetryBase, then after twice
+// as long each time, up to reportRetryMaxDelay, until defaultReportBudget
+// has passed since its first attempt started. That rides out a sidecar
+// that restarts, a load balancer that fails over, or a placement round,
+// each of which takes seconds: giving up closes the stream, which runs
+// every work item in flight on it again. Each wait is spread by up to a
+// quarter either way, so that the reports that failed at the same moment
+// (a sidecar that restarts) are not all sent again at the same moment.
+//
+// defaultReportTimeout bounds one attempt, so a report that hangs counts as
+// a failed one. It is well above the time a sidecar may hold a report while
+// it waits to hand the result over.
+//
+// No retry is made that would have less than reportMinAttempt left of the
+// budget: it could only fail.
+const (
+	reportRetryBase      = 500 * time.Millisecond
+	reportRetryMaxDelay  = 5 * time.Second
+	reportMinAttempt     = 500 * time.Millisecond
+	defaultReportBudget  = time.Minute
+	defaultReportTimeout = 30 * time.Second
+)
+
+func nextReportRetryDelay(d time.Duration) time.Duration {
+	return min(2*d, reportRetryMaxDelay)
+}
+
+func jitteredReportRetryDelay(d time.Duration) time.Duration {
+	return d*3/4 + rand.N(d/2+1)
+}
+
+// retryFits says whether a retry after wait leaves at least
+// reportMinAttempt of the left budget for its attempt.
+func retryFits(left, wait time.Duration) bool {
+	return left-wait >= reportMinAttempt
+}
+
+// After a stream is closed for a failed report, the worker waits before it
+// opens the next one: about defaultReportResetBackoff the first time, twice
+// as long for every such close that follows, up to reportResetMaxBackoff. A
+// sidecar that fails the report of one result every time would otherwise
+// have the work run again, and every other work item of the stream canceled,
+// in a tight loop. The wait starts over once a stream has worked for
+// defaultReportResetCalm before the report that closed it was first sent,
+// or when a stream ends for another reason.
+const (
+	defaultReportResetBackoff = time.Second
+	reportResetMaxBackoff     = 30 * time.Second
+	defaultReportResetCalm    = time.Minute
+)
+
+// workItemStream is one GetWorkItems stream, as the work items that arrived
+// on it see it.
+type workItemStream struct {
+	// ctx ends when the stream is closed, by either side. The work that
+	// arrived on the stream runs on it: the sidecar runs the pending work of
+	// a closed stream again, so what is still running here is canceled.
+	ctx context.Context
+	// cancel closes the stream. The listener then opens a new one.
+	cancel context.CancelFunc
+	opened time.Time
+	// failedReport is the first report whose failure closed the stream, if
+	// one did.
+	failedReport atomic.Pointer[failedReport]
+}
+
+type failedReport struct {
+	err error
+	// since is when the report was first sent.
+	since time.Time
+}
+
+func newWorkItemStream(ctx context.Context) *workItemStream {
+	ctx, cancel := context.WithCancel(ctx)
+	return &workItemStream{ctx: ctx, cancel: cancel, opened: time.Now()}
+}
+
+// closed says whether the stream was closed. The sidecar runs the pending
+// work of a closed stream again, so work that has not ended by then is not
+// reported: what it returns may be the mark of its cancellation (an error,
+// or a partial result), and a sidecar that has not yet seen the stream
+// close, or that matches a report by its instance alone, would record it.
+func (s *workItemStream) closed() bool {
+	return s.ctx.Err() != nil
+}
+
+// closeForFailedReport closes the stream because a result, first sent at
+// since, could not be reported, so that the sidecar runs the stream's
+// pending work again.
+func (s *workItemStream) closeForFailedReport(err error, since time.Time) {
+	s.failedReport.CompareAndSwap(nil, &failedReport{err: err, since: since})
+	s.cancel()
+}
+
+// reportResetBackoff works out how long to wait before opening a stream
+// after one was closed for a failed report.
+type reportResetBackoff struct {
+	base time.Duration
+	calm time.Duration
+	// resets counts the streams in a row closed for a failed report.
+	resets int
+}
+
+// next is called when a stream was closed for a failed report, worked is
+// how long it was open before that report was first sent. Not how long it
+// was open in all: a failing report keeps a stream open for its whole
+// retry budget. It returns the wait before the next stream is opened:
+// between half of and all of base doubled once for every such close before
+// this one, capped at reportResetMaxBackoff.
+func (b *reportResetBackoff) next(worked time.Duration) time.Duration {
+	if worked >= b.calm {
+		b.resets = 0
+	}
+	b.resets++
+	d := b.base
+	for i := 1; i < b.resets && d < reportResetMaxBackoff; i++ {
+		d *= 2
+	}
+	d = min(d, reportResetMaxBackoff)
+	return d/2 + rand.N(d/2+1)
+}
+
+func (b *reportResetBackoff) clear() {
+	b.resets = 0
+}
 
 func (c *TaskHubGrpcClient) startKeepaliveLoop(ctx context.Context) context.CancelFunc {
 	ctx, cancel := context.WithCancel(ctx)
@@ -56,11 +186,11 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 	executor := task.NewTaskExecutorWithLogger(r, c.logger)
 
 	var stream workItemsStream
-	// streamCancel cancels the context of the current GetWorkItems stream. It lets
-	// a work item that cannot reconstruct its history tear down its own stream to
-	// force a reconnect (and the sidecar's prompt CancelWorkflowTask) instead of
-	// waiting for the backend's work-item lease to expire.
-	var streamCancel context.CancelFunc
+	// current is the open GetWorkItems stream. A work item that cannot
+	// reconstruct its history, or cannot report its result, closes the stream
+	// it arrived on to force a reconnect: the sidecar then cancels the
+	// stream's pending work and runs it again.
+	var current *workItemStream
 
 	// historyCache retains each instance's committed history between turns so the
 	// sidecar can send only the delta (see WORKER_CAPABILITY_STATEFUL_HISTORY).
@@ -93,21 +223,21 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 		// Give this stream its own cancelable context (a child of the listener's
 		// ctx) so an individual work item can tear it down without stopping the
 		// listener. Release any prior stream's context first.
-		if streamCancel != nil {
-			streamCancel()
+		if current != nil {
+			current.cancel()
 		}
-		streamCtx, cancel := context.WithCancel(ctx)
-		streamCancel = cancel
+		next := newWorkItemStream(ctx)
 
 		// The sidecar bounds the work items it sends (daprd: its max body
 		// size, which applications raise for large payloads). gRPC's 4MB
 		// default receive limit would reject anything larger and drop the
 		// stream on every redelivery, stalling every workflow on this worker.
-		stream, err = c.client.GetWorkItems(streamCtx, &req, grpc.MaxCallRecvMsgSize(math.MaxInt32))
+		stream, err = c.client.GetWorkItems(next.ctx, &req, grpc.MaxCallRecvMsgSize(math.MaxInt32))
 		if err != nil {
-			cancel()
+			next.cancel()
 			return fmt.Errorf("failed to get work item stream: %w", err)
 		}
+		current = next
 		historyCache.reset()
 		return nil
 	}
@@ -130,6 +260,13 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 				c.logger.Warnf("error while shutting down background processor: %v", shutdownErr)
 			}
 		}()
+		resetBackoff := reportResetBackoff{base: c.reportResetBackoff, calm: c.reportResetCalm}
+		if resetBackoff.base <= 0 {
+			resetBackoff.base = defaultReportResetBackoff
+		}
+		if resetBackoff.calm <= 0 {
+			resetBackoff.calm = defaultReportResetCalm
+		}
 		for {
 			workItem, err := stream.Recv()
 
@@ -139,6 +276,10 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 					c.logger.Infof("stopping background processor: %v", err)
 					return
 				}
+
+				// The stream is over: cancel the work that arrived on it,
+				// which the sidecar runs again, before reconnecting.
+				current.cancel()
 
 				retriable := false
 
@@ -159,6 +300,19 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 				if !retriable {
 					c.logger.Infof("stopping background processor, non retriable error: %v", err)
 					return
+				}
+
+				if failure := current.failedReport.Load(); failure != nil {
+					delay := resetBackoff.next(failure.since.Sub(current.opened))
+					c.logger.Warnf("work item stream closed after a failed report (%d in a row), reconnecting in %v: %v", resetBackoff.resets, delay, failure.err)
+					select {
+					case <-ctx.Done():
+						c.logger.Infof("stopping background processor: %v", ctx.Err())
+						return
+					case <-time.After(delay):
+					}
+				} else {
+					resetBackoff.clear()
 				}
 
 				err = backoff.Retry(
@@ -191,15 +345,15 @@ func (c *TaskHubGrpcClient) StartWorkItemListener(ctx context.Context, r *task.T
 			}
 
 			if orchReq := workItem.GetWorkflowRequest(); orchReq != nil {
-				// Capture this stream's cancel so the handler tears down the
-				// stream it arrived on, not a later reconnected one.
-				teardownStream := streamCancel
+				// Capture this stream so the handler tears down the stream it
+				// arrived on, not a later reconnected one.
+				arrivedOn := current
 				if c.statefulHistoryEnabled() {
 					historyCache.noteDispatch(api.InstanceID(orchReq.GetInstanceId()), workItem.GetCompletionToken())
 				}
-				go c.processWorkflowWorkItem(ctx, executor, historyCache, orchReq, workItem.GetCompletionToken(), teardownStream)
+				go c.processWorkflowWorkItem(ctx, executor, historyCache, orchReq, workItem.GetCompletionToken(), arrivedOn)
 			} else if actReq := workItem.GetActivityRequest(); actReq != nil {
-				go c.processActivityWorkItem(ctx, executor, actReq, workItem.GetCompletionToken())
+				go c.processActivityWorkItem(ctx, executor, actReq, workItem.GetCompletionToken(), current)
 			} else if workItem.GetHealthPing() != nil {
 				continue
 			} else {
@@ -216,14 +370,17 @@ func (c *TaskHubGrpcClient) processWorkflowWorkItem(
 	historyCache *workflowHistoryCache,
 	workItem *protos.WorkflowRequest,
 	completionToken string,
-	teardownStream context.CancelFunc,
+	arrivedOn *workItemStream,
 ) {
 	iid := api.InstanceID(workItem.InstanceId)
+	if arrivedOn.closed() {
+		return
+	}
 
 	// Reconstruct the full committed history. When the sidecar sent a delta
 	// (cachedHistory), prepend the prefix we cached from the previous turn; on a
 	// cache miss, recover the full history via the GetInstanceHistory RPC.
-	pastEvents, err := c.resolveWorkflowHistory(ctx, historyCache, workItem)
+	pastEvents, err := c.resolveWorkflowHistory(arrivedOn.ctx, historyCache, workItem)
 	if err != nil {
 		// The cache-miss fallback fetch failed. There is no per-item NACK in the
 		// protocol, so tear down this stream to force a reconnect: the sidecar's
@@ -233,17 +390,22 @@ func (c *TaskHubGrpcClient) processWorkflowWorkItem(
 		// the fresh (cold) stream, which needs no cache. This also redelivers the
 		// stream's other in-flight tasks, which is acceptable for this rare path
 		// (the fetch almost only fails when the connection is already gone).
-		c.logger.Errorf("%s: failed to resolve workflow history, resetting stream: %v", iid, err)
-		if teardownStream != nil {
-			teardownStream()
+		if arrivedOn.closed() {
+			return
 		}
+		c.logger.Errorf("%s: failed to resolve workflow history, resetting stream: %v", iid, err)
+		arrivedOn.cancel()
 		return
 	}
 
 	opts := backend.ExecuteOptions{
 		PropagatedHistory: workItem.GetPropagatedHistory(),
 	}
-	results, err := executor.ExecuteWorkflow(ctx, iid, pastEvents, workItem.NewEvents, opts)
+	results, err := executor.ExecuteWorkflow(arrivedOn.ctx, iid, pastEvents, workItem.NewEvents, opts)
+	if arrivedOn.closed() {
+		c.logger.Infof("%s: work item stream closed while the workflow task ran, not reporting it: the sidecar runs it again", iid)
+		return
+	}
 
 	// Refresh the cache so the next turn can be served as a delta. The cached
 	// prefix is exactly the committed history we just replayed (never the
@@ -291,13 +453,37 @@ func (c *TaskHubGrpcClient) processWorkflowWorkItem(
 		resp.Version = results.GetVersion()
 	}
 
-	if _, err = c.client.CompleteWorkflowTask(ctx, &resp); err != nil {
-		if ctx.Err() != nil {
-			c.logger.Warn("failed to complete workflow task: context canceled")
-		} else {
-			c.logger.Errorf("failed to complete workflow task: %v", err)
+	// See reportOptions.once. A sidecar that answers Aborted dispatches the
+	// turn again itself.
+	turn := reportOptions{once: completionToken == "", abortedIsFinal: true}
+	c.reportResult(ctx, fmt.Sprintf("workflow task of '%s'", iid), arrivedOn, turn, &resp, func(ctx context.Context) error {
+		_, err := c.client.CompleteWorkflowTask(ctx, &resp)
+		return err
+	}, func(errorType string, reason error) {
+		// The workflow ends here, so its history is of no more use. Only
+		// what the sidecar gave is kept: anything else may be what cannot
+		// be reported.
+		if c.statefulHistoryEnabled() && historyCache.isLatestDispatch(iid, completionToken) {
+			historyCache.delete(iid)
+			historyCache.forgetDispatch(iid)
 		}
-	}
+		resp.CustomStatus = nil
+		resp.Version = nil
+		resp.Actions = []*protos.WorkflowAction{
+			{
+				Id: -1,
+				WorkflowActionType: &protos.WorkflowAction_CompleteWorkflow{
+					CompleteWorkflow: &protos.CompleteWorkflowAction{
+						WorkflowStatus: protos.OrchestrationStatus_ORCHESTRATION_STATUS_FAILED,
+						FailureDetails: &protos.TaskFailureDetails{
+							ErrorType:    errorType,
+							ErrorMessage: reason.Error(),
+						},
+					},
+				},
+			},
+		}
+	})
 }
 
 func (c *TaskHubGrpcClient) processActivityWorkItem(
@@ -305,15 +491,23 @@ func (c *TaskHubGrpcClient) processActivityWorkItem(
 	executor backend.Executor,
 	req *protos.ActivityRequest,
 	completionToken string,
+	arrivedOn *workItemStream,
 ) {
+	if arrivedOn.closed() {
+		return
+	}
 	opts := backend.ExecuteOptions{
 		PropagatedHistory: req.GetPropagatedHistory(),
 	}
 	var ptc *protos.TraceContext = req.ParentTraceContext
-	ctx, err := helpers.ContextFromTraceContext(ctx, ptc)
+	// The activity runs on its stream's context. Its result is reported on
+	// the listener's, so that an attempt in flight is not cut short when the
+	// stream closes; no retry follows it (see reportResult).
+	runCtx, err := helpers.ContextFromTraceContext(arrivedOn.ctx, ptc)
 	if err != nil {
 		c.logger.Warnf("%s: failed to parse trace context: %v", req.Name, err)
 	}
+	ctx, _ = helpers.ContextFromTraceContext(ctx, ptc)
 
 	event := &protos.HistoryEvent{
 		EventId:   req.TaskId,
@@ -328,7 +522,11 @@ func (c *TaskHubGrpcClient) processActivityWorkItem(
 			},
 		},
 	}
-	result, err := executor.ExecuteActivity(ctx, api.InstanceID(req.WorkflowInstance.InstanceId), event, opts)
+	result, err := executor.ExecuteActivity(runCtx, api.InstanceID(req.WorkflowInstance.InstanceId), event, opts)
+	if arrivedOn.closed() {
+		c.logger.Infof("%s: work item stream closed while activity '%s#%d' ran, not reporting it: the sidecar runs it again", req.WorkflowInstance.InstanceId, req.Name, req.TaskId)
+		return
+	}
 
 	resp := protos.ActivityResponse{InstanceId: req.WorkflowInstance.InstanceId, TaskId: req.TaskId, CompletionToken: completionToken}
 	if err != nil {
@@ -347,13 +545,196 @@ func (c *TaskHubGrpcClient) processActivityWorkItem(
 		}
 	}
 
-	if _, err = c.client.CompleteActivityTask(ctx, &resp); err != nil {
+	what := fmt.Sprintf("activity task '%s#%d' of '%s'", req.Name, req.TaskId, req.WorkflowInstance.InstanceId)
+	c.reportResult(ctx, what, arrivedOn, reportOptions{once: completionToken == ""}, &resp, func(ctx context.Context) error {
+		_, err := c.client.CompleteActivityTask(ctx, &resp)
+		return err
+	}, func(errorType string, reason error) {
+		resp.Result = nil
+		resp.FailureDetails = &protos.TaskFailureDetails{
+			ErrorType:    errorType,
+			ErrorMessage: reason.Error(),
+		}
+	})
+}
+
+// The error types of the failure reported in place of a result that cannot
+// be encoded, that is larger than a message may be, and that the sidecar
+// rejected as invalid.
+const (
+	unsendableResultErrorType = "UnsendableResult"
+	resultTooLargeErrorType   = "ResultTooLarge"
+	reportRejectedErrorType   = "ReportRejected"
+)
+
+// reportOptions is how the report of one kind of work item differs from the
+// rule of reportResult.
+type reportOptions struct {
+	// once: a report that failed is not sent again. The stream is closed at
+	// once, so that the sidecar runs the work again. It is set for a work
+	// item without a completion token: its sidecar matches a report by the
+	// instance alone (a workflow's turn) or by instance and task ID (an
+	// activity, whose task ID a workflow that continues as new uses again).
+	// A report sent again after it was in fact taken could then be taken
+	// for the next turn, or for the next activity with that ID.
+	once bool
+	// abortedIsFinal: after an Aborted answer the sidecar runs the work
+	// again by itself, so the report is neither sent again nor is the
+	// stream closed.
+	abortedIsFinal bool
+}
+
+// reportResult sends a work item's result to the sidecar. The sidecar that
+// dispatched the work item waits for the result for as long as the stream the
+// work item arrived on stays open, and the report may be served by another
+// sidecar, so a result that is dropped here leaves the workflow waiting
+// forever. A report that keeps failing, or hanging past reportTimeout,
+// therefore closes that stream (arrivedOn): the dispatching sidecar cancels
+// the work and runs it again. This holds for every error but two kinds.
+//
+// A report for a task or workflow that is gone (isGoneReportError) is
+// dropped: nothing waits for it.
+//
+// A result that is itself at fault (resultAtFault: too large, rejected as
+// invalid, or impossible to encode) is not taken however often the work is
+// run again. fail is then called once to turn resp into a failure, which is
+// reported in its place like any other result.
+func (c *TaskHubGrpcClient) reportResult(
+	ctx context.Context,
+	what string,
+	arrivedOn *workItemStream,
+	opts reportOptions,
+	resp proto.Message,
+	send func(context.Context) error,
+	fail func(errorType string, reason error),
+) {
+	timeout := c.reportTimeout
+	if timeout <= 0 {
+		timeout = defaultReportTimeout
+	}
+	budget := c.reportBudget
+	if budget <= 0 {
+		budget = defaultReportBudget
+	}
+	failed := false
+	first := time.Now()
+	start := first
+	calls := 0
+	delay := reportRetryBase
+	for attempt := 1; ; attempt++ {
+		calls++
+		attemptTimeout := timeout
+		if !opts.once {
+			attemptTimeout = min(timeout, time.Until(start.Add(budget)))
+		}
+		sendCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		err := send(sendCtx)
+		cancel()
+		if err == nil {
+			return
+		}
 		if ctx.Err() != nil {
-			c.logger.Warn("failed to complete activity task: context canceled")
-		} else {
-			c.logger.Errorf("failed to complete activity task: %v", err)
+			c.logger.Warnf("failed to complete %s: context canceled", what)
+			return
+		}
+		if !failed {
+			if errorType, reason := resultAtFault(resp, err); reason != nil {
+				c.logger.Errorf("the result of %s cannot be reported, reporting it as failed: %v", what, reason)
+				fail(errorType, reason)
+				failed = true
+				// The failure is a report of its own, with a budget of its own.
+				attempt = 0
+				start = time.Now()
+				delay = reportRetryBase
+				continue
+			}
+		}
+		if isGoneReportError(err) {
+			c.logger.Warnf("failed to complete %s, which the sidecar no longer waits for: %v", what, err)
+			return
+		}
+		if opts.abortedIsFinal && status.Code(err) == codes.Aborted {
+			c.logger.Warnf("failed to complete %s, which the sidecar runs again: %v", what, err)
+			return
+		}
+		// Once the stream is closed, the sidecar runs the work again and no
+		// longer waits for this report.
+		if arrivedOn.closed() {
+			c.logger.Warnf("failed to complete %s, whose work item stream is closed: the sidecar runs it again: %v", what, err)
+			return
+		}
+		wait := jitteredReportRetryDelay(delay)
+		if opts.once || !retryFits(time.Until(start.Add(budget)), wait) {
+			replaced := ""
+			if failed {
+				replaced = ", its result replaced by a failure"
+			}
+			c.logger.Errorf("failed to complete %s after %d attempts in %v%s, resetting stream: %v",
+				what, calls, time.Since(first).Round(time.Millisecond), replaced, err)
+			arrivedOn.closeForFailedReport(err, first)
+			return
+		}
+		c.logger.Warnf("failed to complete %s (attempt %d), retrying in %v: %v", what, attempt, wait.Round(time.Millisecond), err)
+		select {
+		case <-ctx.Done():
+			c.logger.Warnf("failed to complete %s: context canceled", what)
+			return
+		case <-arrivedOn.ctx.Done():
+			if ctx.Err() == nil {
+				c.logger.Warnf("failed to complete %s, whose work item stream is closed: the sidecar runs it again", what)
+			}
+			return
+		case <-time.After(wait):
+		}
+		delay = nextReportRetryDelay(delay)
+	}
+}
+
+// isGoneReportError says whether the sidecar refused a report because the
+// task or its workflow no longer exists. Nothing waits for that result, so
+// it is dropped. Every other error may leave a workflow waiting.
+func isGoneReportError(err error) bool {
+	switch status.Code(err) {
+	case codes.NotFound, codes.AlreadyExists:
+		return true
+	default:
+		return false
+	}
+}
+
+// resultAtFault says whether a report failed because of the result it
+// carries (resp), which neither sending it again nor running the work again
+// can change. It returns the error type and the reason of the failure to
+// report in the result's place, or a nil reason when the result is not at
+// fault.
+func resultAtFault(resp proto.Message, err error) (errorType string, reason error) {
+	s := status.Convert(err)
+	switch {
+	case isMessageTooLargeError(err):
+		return resultTooLargeErrorType, fmt.Errorf("the task's response is too large to send: %s", s.Message())
+	case s.Code() == codes.InvalidArgument, s.Code() == codes.OutOfRange:
+		return reportRejectedErrorType, fmt.Errorf("the sidecar rejected the task's response: %s: %s", s.Code(), s.Message())
+	case s.Code() == codes.Internal:
+		// gRPC answers Internal when it cannot encode a message, and for
+		// much else.
+		if _, encodeErr := proto.Marshal(resp); encodeErr != nil {
+			return unsendableResultErrorType, fmt.Errorf("the task's response could not be encoded: %w", encodeErr)
 		}
 	}
+	return "", nil
+}
+
+// isMessageTooLargeError says whether a report failed because it is larger
+// than a message may be. gRPC has no code of its own for this: it answers
+// ResourceExhausted, as a rate limit does (which is retried), so the two
+// are told apart by gRPC's own message. grpc-go words it as
+// "trying to send message larger than max (%d vs. %d)" on the sending side
+// (stream.go) and "grpc: received message larger than max (%d vs. %d)" on
+// the receiving side (rpc_util.go), with variants for a compressed message
+// that all hold "larger than max".
+func isMessageTooLargeError(err error) bool {
+	s := status.Convert(err)
+	return s.Code() == codes.ResourceExhausted && strings.Contains(s.Message(), "larger than max")
 }
 
 func newInfiniteRetries() *backoff.ExponentialBackOff {
