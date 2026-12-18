@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,5 +266,97 @@ func Test_workItemContextKeepsOtherErrors(t *testing.T) {
 		require.NotErrorIs(t, err, errWorkItemEnded, "a failure was taken for the end of the turn")
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the work item was not done")
+	}
+}
+
+// warnLogger records the warnings logged.
+type warnLogger struct {
+	Logger
+	lock  sync.Mutex
+	warns []string
+}
+
+func (l *warnLogger) Warnf(format string, v ...any) {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.warns = append(l.warns, fmt.Sprintf(format, v...))
+}
+
+func (l *warnLogger) warnings() []string {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	return append([]string(nil), l.warns...)
+}
+
+// noopCallbackBackend registers completion callbacks and never calls them.
+type noopCallbackBackend struct {
+	Backend
+}
+
+func (noopCallbackBackend) OnWorkflowTaskCompletion(*protos.WorkflowRequest, func(*protos.WorkflowResponse, error)) func() {
+	return func() {}
+}
+
+// Test_workItemContextEndLoggedAtDebug: the gRPC executor's turn ends because
+// the work item's own context ended, after the dispatch or while the dispatch
+// waits for a stream. That is expected: no warning is logged. A turn the
+// engine itself stops still logs one.
+func Test_workItemContextEndLoggedAtDebug(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// queue is the room in the work item queue: none keeps the dispatch
+		// waiting for a stream.
+		queue int
+		// engine ends the engine's context rather than the work item's.
+		engine bool
+		warns  bool
+	}{
+		"turn ends after the dispatch":  {queue: 1},
+		"turn ends during the dispatch": {queue: 0},
+		"engine stops":                  {queue: 1, engine: true, warns: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := &warnLogger{Logger: DefaultLogger()}
+			g := &grpcExecutor{
+				workItemQueue:     make(chan *protos.WorkItem, tc.queue),
+				pendingWorkflows:  newPendingTasks(),
+				pendingActivities: newPendingTasks(),
+				streams:           &sync.Map{},
+				backend:           noopCallbackBackend{},
+				logger:            logger,
+			}
+			engine, stopEngine := context.WithCancel(t.Context())
+			defer stopEngine()
+			wictx, end := context.WithCancel(context.Background())
+			defer end()
+			ctx, stop := withWorkItemContext(engine, wictx)
+			defer stop()
+
+			done := make(chan error, 1)
+			go g.executeWorkflowAsync(ctx, "wf-log", nil, nil, ExecuteOptions{}, func(_ *protos.WorkflowResponse, _ string, err error) {
+				done <- err
+			})
+			time.Sleep(50 * time.Millisecond)
+			if tc.engine {
+				stopEngine()
+			} else {
+				end()
+			}
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				require.Fail(t, "the turn did not end")
+			}
+			if tc.warns {
+				assert.NotEmpty(t, logger.warnings())
+			} else {
+				assert.Empty(t, logger.warnings(), "an expected end of the turn was logged as a warning")
+			}
+		})
 	}
 }

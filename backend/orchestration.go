@@ -105,8 +105,7 @@ func (w *workflowProcessor) ProcessWorkItemAsync(ctx context.Context, wi *Workfl
 		ctx = merged
 		finish := done
 		done = func(err error) {
-			ended := merged.Err() != nil && wi.Context.Err() != nil &&
-				errors.Is(context.Cause(merged), context.Cause(wi.Context))
+			ended := workItemEnded(merged)
 			stop()
 			if err != nil && ended && errors.Is(err, merged.Err()) {
 				err = fmt.Errorf("%w: %w", errWorkItemEnded, err)
@@ -159,13 +158,20 @@ func (w *workflowProcessor) ProcessWorkItemAsync(ctx context.Context, wi *Workfl
 // context ended: the backend's turn moved on, which is expected.
 var errWorkItemEnded = errors.New("the work item's turn ended")
 
+// workItemEnded reports whether ctx ended because the work item's own context
+// did (see withWorkItemContext): the backend's turn moved on, which is
+// expected, not a failure.
+func workItemEnded(ctx context.Context) bool {
+	return ctx.Err() != nil && errors.Is(context.Cause(ctx), errWorkItemEnded)
+}
+
 // withWorkItemContext returns a context that ends when either ctx or the work
 // item's own context ends, and a func that releases it once the work item is
 // done.
 func withWorkItemContext(ctx, wictx context.Context) (context.Context, func()) {
 	merged, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(wictx, func() {
-		cancel(context.Cause(wictx))
+		cancel(fmt.Errorf("%w: %w", errWorkItemEnded, context.Cause(wictx)))
 	})
 	return merged, func() {
 		stop()
