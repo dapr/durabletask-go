@@ -602,6 +602,12 @@ type reportOptions struct {
 // invalid, or impossible to encode) is not taken however often the work is
 // run again. fail is then called once to turn resp into a failure, which is
 // reported in its place like any other result.
+//
+// Once the stream is closed, nothing more is sent, neither a retry nor a
+// failure in the result's place: the sidecar runs the work again, and one
+// that matches reports without a completion token could take it for the
+// result of that new run. An attempt in flight when the stream closes runs
+// to its end.
 func (c *TaskHubGrpcClient) reportResult(
 	ctx context.Context,
 	what string,
@@ -625,6 +631,10 @@ func (c *TaskHubGrpcClient) reportResult(
 	calls := 0
 	delay := reportRetryBase
 	for attempt := 1; ; attempt++ {
+		if arrivedOn.closed() {
+			c.logger.Warnf("not completing %s, whose work item stream is closed: the sidecar runs it again", what)
+			return
+		}
 		calls++
 		attemptTimeout := timeout
 		if !opts.once {
@@ -638,6 +648,10 @@ func (c *TaskHubGrpcClient) reportResult(
 		}
 		if ctx.Err() != nil {
 			c.logger.Warnf("failed to complete %s: context canceled", what)
+			return
+		}
+		if arrivedOn.closed() {
+			c.logger.Warnf("failed to complete %s, whose work item stream is closed: the sidecar runs it again: %v", what, err)
 			return
 		}
 		if !failed {
@@ -658,12 +672,6 @@ func (c *TaskHubGrpcClient) reportResult(
 		}
 		if opts.abortedIsFinal && status.Code(err) == codes.Aborted {
 			c.logger.Warnf("failed to complete %s, which the sidecar runs again: %v", what, err)
-			return
-		}
-		// Once the stream is closed, the sidecar runs the work again and no
-		// longer waits for this report.
-		if arrivedOn.closed() {
-			c.logger.Warnf("failed to complete %s, whose work item stream is closed: the sidecar runs it again: %v", what, err)
 			return
 		}
 		wait := jitteredReportRetryDelay(delay)
