@@ -704,6 +704,10 @@ func (c *TaskHubGrpcClient) reportResult(
 // isGoneReportError says whether the sidecar refused a report because the
 // task or its workflow no longer exists. Nothing waits for that result, so
 // it is dropped. Every other error may leave a workflow waiting.
+//
+// The backends in this repository answer a task they do not hold with a
+// plain error (codes.Unknown), which is retried: behind a load balancer,
+// another sidecar may hold the task and wait for its result.
 func isGoneReportError(err error) bool {
 	switch status.Code(err) {
 	case codes.NotFound, codes.AlreadyExists:
