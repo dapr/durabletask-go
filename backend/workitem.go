@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -24,6 +25,16 @@ type WorkflowWorkItem struct {
 	IncomingHistory *protos.PropagatedHistory
 	// sent to each activity (child wf use state.PendingMessages)
 	OutgoingHistory map[int32]*protos.PropagatedHistory
+	// Context, when set, is the context of the backend's turn that scheduled
+	// the work item. Once it ends, the processor stops waiting for the
+	// worker's result, abandons the work item and frees its slot, as when the
+	// processor itself stops: a backend whose turn can end first, such as when
+	// the workflow's key moves to another host, would otherwise hold the slot
+	// until the worker's stream closes. A work item whose Context ended before
+	// it is processed is abandoned without being sent to the worker. A result
+	// that arrived before the end is still completed. An executor that runs
+	// the workflow inline frees the slot once it returns.
+	Context context.Context
 }
 
 // String implements core.WorkItem and fmt.Stringer
