@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -1017,6 +1018,54 @@ func TestReportRetryBudget(t *testing.T) {
 		require.Len(t, f.started, 1)
 		assert.InDelta(t, defaultReportTimeout.Seconds(), f.deadline[0].Seconds(), 0.5)
 		assert.True(t, stream.closed())
+	})
+}
+
+// Once the stream a work item arrived on is closed, the sidecar runs the work
+// again, so nothing more is sent for it: neither a retry nor a failure in the
+// result's place.
+func TestReportOnClosedStream(t *testing.T) {
+	t.Parallel()
+
+	c := &TaskHubGrpcClient{logger: backend.DefaultLogger(), reportBudget: testReportBudget}
+
+	refusals := map[string]error{
+		"rejected":  status.Error(codes.InvalidArgument, "bad result"),
+		"too large": status.Error(codes.ResourceExhausted, "grpc: received message larger than max (2000 vs. 1024)"),
+	}
+	for name, refusal := range refusals {
+		for _, once := range []bool{true, false} {
+			t.Run(fmt.Sprintf("a result %s as the stream closes is not replaced by a failure (once=%t)", name, once), func(t *testing.T) {
+				t.Parallel()
+				stream := newWorkItemStream(t.Context())
+				sends, replaced := 0, 0
+				c.reportResult(t.Context(), "task", stream, reportOptions{once: once}, &protos.ActivityResponse{},
+					func(context.Context) error {
+						sends++
+						if sends == 1 {
+							stream.cancel()
+							return refusal
+						}
+						return nil
+					}, func(string, error) { replaced++ })
+
+				assert.Equal(t, 1, sends)
+				assert.Zero(t, replaced)
+				assert.Nil(t, stream.failedReport.Load(), "the stream closed for another reason")
+			})
+		}
+	}
+
+	t.Run("nothing is sent on a stream already closed", func(t *testing.T) {
+		t.Parallel()
+		stream := newWorkItemStream(t.Context())
+		stream.cancel()
+		sends := 0
+		c.reportResult(t.Context(), "task", stream, reportOptions{}, &protos.ActivityResponse{},
+			func(context.Context) error { sends++; return nil }, func(string, error) {})
+
+		assert.Zero(t, sends)
+		assert.Nil(t, stream.failedReport.Load())
 	})
 }
 
