@@ -49,6 +49,9 @@ type reportSidecar struct {
 	reportedAt []time.Time
 	// The failure of each report, nil for one that carries a result.
 	failures []*protos.TaskFailureDetails
+	// hold delays the work item on the stream of that number: the stream
+	// is open and works, with nothing to report, for that long.
+	hold map[int32]time.Duration
 
 	// end makes the sidecar end one stream, as one that goes away does.
 	end chan struct{}
@@ -75,7 +78,13 @@ func (s *reportSidecar) GetWorkItems(_ *protos.GetWorkItemsRequest, stream proto
 	n := s.streams.Add(1)
 	s.lock.Lock()
 	s.openedAt = append(s.openedAt, time.Now())
+	hold := s.hold[n]
 	s.lock.Unlock()
+	select {
+	case <-time.After(hold):
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
 	if err := stream.Send(s.workItem); err != nil {
 		return err
 	}
@@ -197,6 +206,7 @@ func startReportWorkerWith(t *testing.T, configure func(*TaskHubGrpcClient), wor
 		started:  make(chan struct{}, 16),
 		canceled: make(chan struct{}, 16),
 		release:  make(chan struct{}),
+		hold:     make(map[int32]time.Duration),
 	}
 
 	lis := bufconn.Listen(1 << 20)
@@ -778,12 +788,17 @@ func TestWorkItemOfClosedStreamIsNotStarted(t *testing.T) {
 
 	assert.Zero(t, started.Load())
 	assert.Empty(t, client.responses)
+	assert.Empty(t, client.activities)
 
-	// The same work items on an open stream are started.
+	// The same work items on an open stream are started and reported.
 	openStream := newWorkItemStream(t.Context())
+	c.processActivityWorkItem(t.Context(), executor, activityWorkItem("act").GetActivityRequest(), "token", openStream)
+	assert.Equal(t, int32(1), started.Load())
+	assert.Len(t, client.activities, 1)
 	c.processWorkflowWorkItem(t.Context(), executor, newWorkflowHistoryCache(c.historyCacheConfig),
 		workflowWorkItem("wf").GetWorkflowRequest(), "token", openStream)
-	assert.Equal(t, int32(1), started.Load())
+	assert.Equal(t, int32(2), started.Load())
+	assert.NotEmpty(t, client.responses)
 }
 
 // failingReports answers the first n reports with err, the rest with OK,
@@ -1101,7 +1116,14 @@ func TestReportAttemptDeadline(t *testing.T) {
 // and takes those that follow.
 type rejectingClient struct {
 	protos.TaskHubSidecarServiceClient
-	responses []*protos.WorkflowResponse
+	responses  []*protos.WorkflowResponse
+	activities []*protos.ActivityResponse
+}
+
+// CompleteActivityTask takes every activity's result.
+func (c *rejectingClient) CompleteActivityTask(_ context.Context, res *protos.ActivityResponse, _ ...grpc.CallOption) (*protos.CompleteTaskResponse, error) {
+	c.activities = append(c.activities, proto.Clone(res).(*protos.ActivityResponse))
+	return &protos.CompleteTaskResponse{}, nil
 }
 
 func (c *rejectingClient) CompleteWorkflowTask(_ context.Context, res *protos.WorkflowResponse, _ ...grpc.CallOption) (*protos.CompleteTaskResponse, error) {
@@ -1220,6 +1242,76 @@ func TestReportResetBackoff(t *testing.T) {
 		}
 		b.clear()
 		between(t, b.next(0), 500*time.Millisecond, time.Second)
+	})
+}
+
+// The wait before the stream that follows one closed for a failed report
+// starts over, through the listener, after a stream that worked for the calm
+// period before its report failed, and after a stream that ended for another
+// reason.
+func TestReportResetBackoffStartsOver(t *testing.T) {
+	t.Parallel()
+
+	const base = 200 * time.Millisecond
+	failing := slices.Repeat([]error{status.Error(codes.Internal, "cannot take this result")}, attemptsInTestBudget)
+	// waitAfter is how long the worker waited after the last attempt on
+	// stream n (from 1) before it opened the next stream. Without the start
+	// over, the third close in a row waits at least 2*base.
+	waitAfter := func(sidecar *reportSidecar, n int, lastReport int) time.Duration {
+		sidecar.lock.Lock()
+		defer sidecar.lock.Unlock()
+		return sidecar.openedAt[n].Sub(sidecar.reportedAt[lastReport-1])
+	}
+
+	t.Run("after a stream that worked for the calm period", func(t *testing.T) {
+		t.Parallel()
+		const calm = 500 * time.Millisecond
+		sidecar := startReportWorkerWith(t,
+			func(c *TaskHubGrpcClient) {
+				c.reportResetBackoff = base
+				c.reportResetCalm = calm
+			},
+			activityWorkItem("act"),
+			slices.Concat(failing, failing, failing)...,
+		)
+		sidecar.lock.Lock()
+		sidecar.hold[3] = calm + 100*time.Millisecond
+		sidecar.lock.Unlock()
+
+		for n := int32(1); n <= 3; n++ {
+			expectNext(t, sidecar.opened, n, "the stream")
+			expectNext(t, sidecar.closed, n, "the close of the stream")
+		}
+		expectNext(t, sidecar.opened, 4, "the stream after the third close")
+
+		assert.Less(t, waitAfter(sidecar, 3, 3*attemptsInTestBudget), 2*base)
+	})
+
+	t.Run("after a stream that ended for another reason", func(t *testing.T) {
+		t.Parallel()
+		// Streams 1 and 2 close for the failed report, stream 3 takes it and
+		// is then ended by the sidecar, stream 4 closes for the failed report.
+		sidecar := startReportWorkerWith(t,
+			func(c *TaskHubGrpcClient) { c.reportResetBackoff = base },
+			activityWorkItem("act"),
+			slices.Concat(failing, failing, []error{nil}, failing)...,
+		)
+
+		for n := int32(1); n <= 2; n++ {
+			expectNext(t, sidecar.opened, n, "the stream")
+			expectNext(t, sidecar.closed, n, "the close of the stream")
+		}
+		expectNext(t, sidecar.opened, 3, "the third stream")
+		for n := int32(1); n <= 2*attemptsInTestBudget+1; n++ {
+			expectNext(t, sidecar.reported, n, "the report")
+		}
+		sidecar.end <- struct{}{}
+		expectNext(t, sidecar.closed, 3, "the end of the third stream")
+		expectNext(t, sidecar.opened, 4, "the fourth stream")
+		expectNext(t, sidecar.closed, 4, "the close of the fourth stream")
+		expectNext(t, sidecar.opened, 5, "the stream after it")
+
+		assert.Less(t, waitAfter(sidecar, 4, 3*attemptsInTestBudget+1), 2*base)
 	})
 }
 
