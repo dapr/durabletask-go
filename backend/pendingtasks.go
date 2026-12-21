@@ -53,12 +53,16 @@ func (p *pendingTasks) add(key string, wi *protos.WorkItem, iid api.InstanceID, 
 	}
 }
 
-func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string) {
+// dispatched records the stream wi is sent on and reports whether wi is
+// still pending.
+func (p *pendingTasks) dispatched(wi *protos.WorkItem, streamID string) bool {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	if e, ok := p.executions[wi]; ok {
+	e, ok := p.executions[wi]
+	if ok {
 		e.streamID = streamID
 	}
+	return ok
 }
 
 // setCompletionWaitsForSave records whether the stream wi is being sent on

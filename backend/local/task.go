@@ -85,10 +85,13 @@ type registration[R completion] struct {
 }
 
 // registry holds every live registration per task key. Several executions of
-// the same task can be pending at once (a recreated instance or a superseded
-// dispatch), so a delivery reaches all of them and each execution's arbiter
-// settles on its own response. Keeping only the latest would strand the
-// others until their context ends.
+// the same task can be pending at once (a recreated instance, or a
+// re-dispatch of the same scheduling), so a delivery reaches all of them.
+// Each execution's arbiter checks the completion token. An execution of
+// another scheduling discards the response. The dispatches of one scheduling
+// settle on the same result, but a failure settles only the dispatch that
+// sent it. Keeping only the latest registration would strand the others until
+// their context ends.
 type registry[R completion] struct {
 	lock  sync.Mutex
 	byKey map[string][]*registration[R]
