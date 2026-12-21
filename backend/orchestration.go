@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -91,6 +92,28 @@ func (p *workflowProcessor) NextWorkItem(ctx context.Context) (*WorkflowWorkItem
 // execution from the goroutine that delivered the previous one. Executors
 // that cannot deliver by callback are invoked inline by the turn.
 func (w *workflowProcessor) ProcessWorkItemAsync(ctx context.Context, wi *WorkflowWorkItem, done func(error)) {
+	if wi.Context != nil {
+		// A turn that ended already is not sent to the worker: the merged
+		// context below ends only once its callback has run.
+		if wi.Context.Err() != nil {
+			done(fmt.Errorf("%w: %w", errWorkItemEnded, context.Cause(wi.Context)))
+			return
+		}
+		var merged context.Context
+		var stop func()
+		merged, stop = withWorkItemContext(ctx, wi.Context)
+		ctx = merged
+		finish := done
+		done = func(err error) {
+			ended := workItemEnded(merged)
+			stop()
+			if err != nil && ended && errors.Is(err, merged.Err()) {
+				err = fmt.Errorf("%w: %w", errWorkItemEnded, err)
+			}
+			finish(err)
+		}
+	}
+
 	w.logger.Debugf("%v: received work item with %d new event(s): %v", wi.InstanceID, len(wi.NewEvents), helpers.HistoryListSummary(wi.NewEvents))
 
 	if wi.State == nil {
@@ -129,6 +152,31 @@ func (w *workflowProcessor) ProcessWorkItemAsync(ctx context.Context, wi *Workfl
 		done:           done,
 	}
 	turn.execute()
+}
+
+// errWorkItemEnded marks the error of a work item that ended because its own
+// context ended: the backend's turn moved on, which is expected.
+var errWorkItemEnded = errors.New("the work item's turn ended")
+
+// workItemEnded reports whether ctx ended because the work item's own context
+// did (see withWorkItemContext): the backend's turn moved on, which is
+// expected, not a failure.
+func workItemEnded(ctx context.Context) bool {
+	return ctx.Err() != nil && errors.Is(context.Cause(ctx), errWorkItemEnded)
+}
+
+// withWorkItemContext returns a context that ends when either ctx or the work
+// item's own context ends, and a func that releases it once the work item is
+// done.
+func withWorkItemContext(ctx, wictx context.Context) (context.Context, func()) {
+	merged, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(wictx, func() {
+		cancel(fmt.Errorf("%w: %w", errWorkItemEnded, context.Cause(wictx)))
+	})
+	return merged, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 // workflowTurn carries a workflow work item through its execute-apply loop in
