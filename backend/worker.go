@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -151,7 +152,11 @@ func (w *worker[T]) StopAndDrain() {
 
 func (w *worker[T]) finishWorkItem(ctx context.Context, wi T, err error) {
 	if err != nil {
-		w.logger.Errorf("%v: failed to process work item: %v", w.Name(), err)
+		if errors.Is(err, errWorkItemEnded) {
+			w.logger.Debugf("%v: abandoning work item: %v", w.Name(), err)
+		} else {
+			w.logger.Errorf("%v: failed to process work item: %v", w.Name(), err)
+		}
 		if err = w.processor.AbandonWorkItem(context.Background(), wi); err != nil {
 			w.logger.Errorf("%v: failed to abandon work item: %v", w.Name(), err)
 		}

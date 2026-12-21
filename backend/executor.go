@@ -266,7 +266,11 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 				done(nil, token, errors.New("operation aborted"))
 				return
 			}
-			g.logger.Warnf("%s: failed before receiving workflow result", iid)
+			if workItemEnded(ctx) {
+				g.logger.Debugf("%s: workflow turn ended before its result", iid)
+			} else {
+				g.logger.Warnf("%s: failed before receiving workflow result", iid)
+			}
 			done(nil, token, err)
 			return
 		}
@@ -285,7 +289,11 @@ func (g *grpcExecutor) executeWorkflowAsync(ctx context.Context, iid api.Instanc
 	}
 
 	if err := g.dispatchWorkflowWorkItem(ctx, iid, workItem); err != nil {
-		g.logger.Warnf("%s: context canceled before dispatching workflow work item", iid)
+		if workItemEnded(ctx) {
+			g.logger.Debugf("%s: workflow turn ended before its work item was dispatched", iid)
+		} else {
+			g.logger.Warnf("%s: context canceled before dispatching workflow work item", iid)
+		}
 		deliver(nil, fmt.Errorf("context canceled before dispatching workflow work item: %w", err))
 	}
 }
