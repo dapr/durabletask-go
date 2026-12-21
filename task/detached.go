@@ -123,6 +123,12 @@ func WithDetachedWorkflowAppNamespace(namespace string) DetachedWorkflowOptionsF
 // '-' separator keeps the generated ID safe for consumers that
 // propagate the instance id into RFC 1123 subdomain identifiers.
 //
+// On replay, the Nth call returns the instance ID that history recorded
+// for the Nth detached spawn, overriding both the default and
+// WithDetachedWorkflowInstanceID. This keeps a rerun of the caller (which
+// runs under a new instance ID) pointing at the already-spawned instance
+// instead of spawning a second one.
+//
 // If the workflow author needs the spawned workflow's result, they should
 // model the dependency through external events (RaiseEvent / WaitForEvent)
 // or shared state — there is no built-in completion channel.
@@ -146,6 +152,16 @@ func (ctx *WorkflowContext) ScheduleNewDetachedWorkflow(workflow any, opts ...De
 		return api.EmptyInstanceID, fmt.Errorf("WithDetachedWorkflowInstanceID was passed an empty string; omit the option to opt into the default ID")
 	} else {
 		instanceID = *options.instanceID
+	}
+
+	// On replay, the spawn at this position already happened: hand back the
+	// instance ID recorded in history rather than the one computed above,
+	// which differs when the caller's own instance ID changed (rerun).
+	if ctx.detachedCallIndex < len(ctx.recordedDetached) {
+		if recorded := ctx.recordedDetached[ctx.detachedCallIndex]; recorded.eventID <= ctx.sequenceNumber {
+			instanceID = recorded.instanceID
+			ctx.detachedCallIndex++
+		}
 	}
 
 	workflowName := helpers.GetTaskFunctionName(workflow)
